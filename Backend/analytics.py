@@ -1,23 +1,32 @@
 import os
 import sqlite3
-import pandas as pd
 import numpy as np
+import pandas as pd
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error
 from sklearn.model_selection import train_test_split
 
 DB_PATH = "steel_ledger.db"
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+
+def _get_database_url() -> str:
+    return os.getenv("DATABASE_URL", "").strip()
 
 
 def _is_postgres() -> bool:
-    return bool(DATABASE_URL)
+    url = _get_database_url()
+    return url.startswith("postgres://") or url.startswith("postgresql://")
 
 
 def _get_conn():
     if _is_postgres():
         import psycopg2
-        return psycopg2.connect(DATABASE_URL)
+
+        url = _get_database_url()
+        if "sslmode=" not in url:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}sslmode=require"
+        return psycopg2.connect(url)
     return sqlite3.connect(DB_PATH)
 
 
@@ -56,6 +65,19 @@ def normalize_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def train_and_evaluate_reference_model(excel_path: str = "dynamic_steel.xlsx") -> dict:
+    if not os.path.exists(excel_path):
+        return {
+            "training_rows": 0,
+            "rate_test_mae_pkr": None,
+            "category_avg_rates": {},
+            "global_avg_rate": 150.0,
+            "w_model": None,
+            "c_model": None,
+            "weekly_history_len": 0,
+            "baseline_weekly_weight": 1000.0,
+            "baseline_weekly_credit": 150000.0,
+        }
+
     raw = pd.read_excel(excel_path, sheet_name="Dynamic Steel Data", engine="openpyxl")
     df = normalize_dataframe(raw)
 
@@ -159,7 +181,10 @@ def clear_user_db(db_path: str = DB_PATH) -> None:
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        cur.execute("DELETE FROM user_transactions")
+        if _is_postgres():
+            cur.execute("TRUNCATE TABLE user_transactions RESTART IDENTITY")
+        else:
+            cur.execute("DELETE FROM user_transactions")
         conn.commit()
     finally:
         conn.close()
@@ -215,8 +240,7 @@ def save_user_dataframe_to_db(df: pd.DataFrame, db_path: str = DB_PATH) -> int:
 def load_user_dataframe_from_db(db_path: str = DB_PATH) -> pd.DataFrame:
     conn = _get_conn()
     try:
-        query_df = pd.read_sql_query(
-            """
+        sql = """
             SELECT
                 id,
                 tx_date AS "Date",
@@ -230,9 +254,15 @@ def load_user_dataframe_from_db(db_path: str = DB_PATH) -> pd.DataFrame:
                 item_type AS "Type"
             FROM user_transactions
             ORDER BY tx_date ASC, id ASC
-            """,
-            conn,
-        )
+        """
+        if _is_postgres():
+            cur = conn.cursor()
+            cur.execute(sql)
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+            query_df = pd.DataFrame(rows, columns=cols)
+        else:
+            query_df = pd.read_sql_query(sql, conn)
     finally:
         conn.close()
     return normalize_dataframe(query_df)
