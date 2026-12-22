@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -9,6 +9,7 @@ import {
   Download,
   FileSpreadsheet,
   LayoutDashboard,
+  LogOut,
   Plus,
   RotateCcw,
   Scale,
@@ -19,8 +20,15 @@ import {
   Users,
   Wallet,
 } from "lucide-react";
-
-const API_BASE = "http://127.0.0.1:8000";
+import { LoginScreen } from "@/components/login-screen";
+import {
+  apiFetch,
+  clearToken,
+  getStoredToken,
+  storeToken,
+  subscribeToken,
+  UnauthorizedError,
+} from "@/lib/api";
 
 function CleanCashflowChart({ series }: { series: any[] }) {
   if (!series || series.length === 0) {
@@ -150,22 +158,52 @@ export default function HomePage() {
 
   const liveCalculatedCredit = (Number(weightKg) || 0) * (Number(ratePkr) || 0);
 
+  const storedToken = useSyncExternalStore<string | null | undefined>(
+    subscribeToken,
+    getStoredToken,
+    () => undefined
+  );
+  const authChecked = storedToken !== undefined;
+  const token = storedToken ?? null;
+
+  function handleLogin(newToken: string) {
+    setLoading(true);
+    storeToken(newToken);
+  }
+
+  function handleLogout() {
+    clearToken();
+    setOverview(null);
+  }
+
+  async function authedFetch(path: string, init?: RequestInit) {
+    if (!token) throw new UnauthorizedError();
+    try {
+      return await apiFetch(path, token, init);
+    } catch (error) {
+      if (error instanceof UnauthorizedError) handleLogout();
+      throw error;
+    }
+  }
+
   async function loadOverview(activeFilter: string = supplierFilter) {
     try {
       const encoded = encodeURIComponent(activeFilter || "All");
-      const res = await fetch(`${API_BASE}/api/overview?supplier=${encoded}`, { cache: "no-store" });
-      const json = await res.json();
+      const json = await authedFetch(`/api/overview?supplier=${encoded}`);
       setOverview(json);
     } catch (error) {
-      console.error("Error loading overview:", error);
+      if (!(error instanceof UnauthorizedError)) {
+        console.error("Error loading overview:", error);
+        setOverview(null);
+      }
     } finally {
       setLoading(false);
     }
   }
 
   useEffect(() => {
-    loadOverview(supplierFilter);
-  }, [supplierFilter]);
+    if (token) loadOverview(supplierFilter);
+  }, [supplierFilter, token]);
 
   function showToast(msg: string) {
     setToastMsg(msg);
@@ -198,7 +236,7 @@ export default function HomePage() {
               debit_pkr: Number(debitPkr) || 0,
             };
 
-      await fetch(`${API_BASE}/api/transactions`, {
+      await authedFetch(`/api/transactions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -214,6 +252,8 @@ export default function HomePage() {
           : `Saved ${Number(payload.debit_pkr).toLocaleString()} PKR payment entry.`
       );
       await loadOverview(supplierFilter);
+    } catch (error) {
+      if (!(error instanceof UnauthorizedError)) showToast("Could not save entry. Please try again.");
     } finally {
       setSubmitting(false);
     }
@@ -221,9 +261,13 @@ export default function HomePage() {
 
   async function handleDeleteEntry(entryId: number) {
     if (!entryId) return;
-    await fetch(`${API_BASE}/api/transactions/${entryId}`, { method: "DELETE" });
-    showToast("Entry removed and balances recalculated.");
-    await loadOverview(supplierFilter);
+    try {
+      await authedFetch(`/api/transactions/${entryId}`, { method: "DELETE" });
+      showToast("Entry removed and balances recalculated.");
+      await loadOverview(supplierFilter);
+    } catch (error) {
+      if (!(error instanceof UnauthorizedError)) showToast("Could not delete entry.");
+    }
   }
 
   async function handleExcelUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -234,24 +278,29 @@ export default function HomePage() {
     formData.append("file", file);
 
     try {
-      const res = await fetch(`${API_BASE}/api/upload-excel`, {
+      const result = await authedFetch(`/api/upload-excel`, {
         method: "POST",
         body: formData,
       });
-      const result = await res.json();
       showToast(`Imported ${result.rows_added} rows from ${file.name}.`);
       await loadOverview(supplierFilter);
-    } catch {
-      showToast("Import failed. Check Excel column format.");
+    } catch (error) {
+      if (!(error instanceof UnauthorizedError)) showToast("Import failed. Check Excel column format.");
+    } finally {
+      e.target.value = "";
     }
   }
 
   async function handleResetUserData() {
-    await fetch(`${API_BASE}/api/reset-user-data`, { method: "POST" });
-    setSupplierFilter("All");
-    setSearchQuery("");
-    showToast("Ledger cleared. Ready for fresh entries.");
-    await loadOverview("All");
+    try {
+      await authedFetch(`/api/reset-user-data`, { method: "POST" });
+      setSupplierFilter("All");
+      setSearchQuery("");
+      showToast("Ledger cleared. Ready for fresh entries.");
+      await loadOverview("All");
+    } catch (error) {
+      if (!(error instanceof UnauthorizedError)) showToast("Could not clear ledger.");
+    }
   }
 
   function handleExportCsv() {
@@ -278,7 +327,11 @@ export default function HomePage() {
     setSupplierFilter(searchQuery.trim() ? searchQuery.trim() : "All");
   }
 
-  if (loading) {
+  if (authChecked && !token) {
+    return <LoginScreen onLogin={handleLogin} />;
+  }
+
+  if (!authChecked || loading) {
     return (
       <main className="min-h-screen bg-[#F8FAFC] text-slate-600 flex items-center justify-center">
         <div className="text-center space-y-2.5">
@@ -295,14 +348,29 @@ export default function HomePage() {
         <div className="bg-white border border-slate-200 rounded-2xl p-8 max-w-md shadow-sm">
           <h2 className="text-xl font-bold text-slate-900">Backend Engine Offline</h2>
           <p className="text-sm text-slate-500 mt-2">
-            Start{" "}
-            <code className="bg-slate-100 px-1.5 py-0.5 rounded text-slate-800">
-              fastapi dev main.py
-            </code>{" "}
-            inside your{" "}
-            <code className="bg-slate-100 px-1.5 py-0.5 rounded text-slate-800">Backend</code>{" "}
-            folder, then refresh.
+            Could not load your ledger from the SteelPulse backend. Please try again in a moment.
           </p>
+          <div className="mt-5 flex items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                loadOverview(supplierFilter);
+              }}
+              className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer transition"
+            >
+              <RotateCcw className="w-4 h-4" />
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer transition"
+            >
+              <LogOut className="w-4 h-4" />
+              Sign out
+            </button>
+          </div>
         </div>
       </main>
     );
@@ -381,6 +449,16 @@ export default function HomePage() {
                 </button>
               </>
             )}
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-3.5 py-2.5 rounded-xl text-sm cursor-pointer transition"
+              title="Sign out"
+            >
+              <LogOut className="w-4 h-4" />
+              <span className="sr-only">Sign out</span>
+            </button>
           </div>
         </div>
       </nav>
