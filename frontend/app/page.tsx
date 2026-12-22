@@ -1,0 +1,1014 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowDownLeft,
+  ArrowUpRight,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  LayoutDashboard,
+  Plus,
+  RotateCcw,
+  Scale,
+  Search,
+  Sparkles,
+  Trash2,
+  TrendingUp,
+  Users,
+  Wallet,
+} from "lucide-react";
+
+const API_BASE = "http://127.0.0.1:8000";
+
+function CleanCashflowChart({ series }: { series: any[] }) {
+  if (!series || series.length === 0) {
+    return (
+      <div className="h-56 flex flex-col items-center justify-center text-center border border-dashed border-slate-200 rounded-2xl bg-slate-50/70 p-6">
+        <TrendingUp className="w-7 h-7 text-slate-400 mb-2" />
+        <p className="text-base font-semibold text-slate-700">No cashflow trend yet</p>
+        <p className="text-sm text-slate-500 mt-1">
+          Add your first entry above or upload an Excel sheet to visualize daily inflows and payouts.
+        </p>
+      </div>
+    );
+  }
+
+  const width = 640;
+  const height = 220;
+  const padX = 34;
+  const padY = 24;
+
+  const maxVal = Math.max(
+    1,
+    ...series.map((d) => Math.max(Number(d.credit || 0), Number(d.debit || 0)))
+  );
+
+  const getX = (idx: number) => {
+    if (series.length === 1) return width / 2;
+    return padX + (idx / (series.length - 1)) * (width - padX * 2);
+  };
+
+  const getY = (val: number) => {
+    const ratio = Number(val || 0) / maxVal;
+    return height - padY - ratio * (height - padY * 2);
+  };
+
+  const creditPoints = series.map((d, i) => `${getX(i)},${getY(d.credit)}`).join(" ");
+  const debitPoints = series.map((d, i) => `${getX(i)},${getY(d.debit)}`).join(" ");
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-5 text-sm font-medium">
+          <span className="inline-flex items-center gap-2 text-emerald-700">
+            <span className="w-3 h-3 rounded-full bg-emerald-500 inline-block" />
+            Credit Stock (+)
+          </span>
+          <span className="inline-flex items-center gap-2 text-indigo-700">
+            <span className="w-3 h-3 rounded-full bg-indigo-500 inline-block" />
+            Payments / Debit (-)
+          </span>
+        </div>
+        <span className="text-xs font-medium text-slate-500">{series.length} active days</span>
+      </div>
+
+      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-56 overflow-visible">
+        <line
+          x1={padX}
+          y1={height - padY}
+          x2={width - padX}
+          y2={height - padY}
+          stroke="#e2e8f0"
+          strokeWidth="1.5"
+        />
+        <line
+          x1={padX}
+          y1={padY}
+          x2={width - padX}
+          y2={padY}
+          stroke="#f1f5f9"
+          strokeWidth="1"
+          strokeDasharray="4 4"
+        />
+        <polyline
+          fill="none"
+          stroke="#10b981"
+          strokeWidth="3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          points={creditPoints}
+        />
+        <polyline
+          fill="none"
+          stroke="#6366f1"
+          strokeWidth="2.5"
+          strokeDasharray="5 4"
+          strokeLinecap="round"
+          points={debitPoints}
+        />
+        {series.map((d, i) => (
+          <circle
+            key={i}
+            cx={getX(i)}
+            cy={getY(d.credit)}
+            r="3.5"
+            fill="#10b981"
+            stroke="#ffffff"
+            strokeWidth="1.5"
+          />
+        ))}
+        <text x={padX} y={height - 2} fill="#64748b" fontSize="12">
+          {series[0]?.date}
+        </text>
+        <text x={width - padX} y={height - 2} textAnchor="end" fill="#64748b" fontSize="12">
+          {series[series.length - 1]?.date}
+        </text>
+      </svg>
+    </div>
+  );
+}
+
+export default function HomePage() {
+  const [overview, setOverview] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [toastMsg, setToastMsg] = useState("");
+  const [activeTab, setActiveTab] = useState<"ledger" | "intelligence" | "partners">("ledger");
+
+  const [supplierFilter, setSupplierFilter] = useState("All");
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const [entryMode, setEntryMode] = useState<"stock" | "payment">("stock");
+  const [supplier, setSupplier] = useState("");
+  const [category, setCategory] = useState("MS");
+  const [weighBridge, setWeighBridge] = useState("Al-Noor");
+  const [weightKg, setWeightKg] = useState("");
+  const [ratePkr, setRatePkr] = useState("");
+  const [debitPkr, setDebitPkr] = useState("");
+
+  const liveCalculatedCredit = (Number(weightKg) || 0) * (Number(ratePkr) || 0);
+
+  async function loadOverview(activeFilter: string = supplierFilter) {
+    try {
+      const encoded = encodeURIComponent(activeFilter || "All");
+      const res = await fetch(`${API_BASE}/api/overview?supplier=${encoded}`, { cache: "no-store" });
+      const json = await res.json();
+      setOverview(json);
+    } catch (error) {
+      console.error("Error loading overview:", error);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadOverview(supplierFilter);
+  }, [supplierFilter]);
+
+  function showToast(msg: string) {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg(""), 4000);
+  }
+
+  async function handleSaveManualEntry(e: React.FormEvent) {
+    e.preventDefault();
+    if (!supplier.trim()) return;
+    setSubmitting(true);
+    try {
+      const payload =
+        entryMode === "stock"
+          ? {
+              supplier: supplier.trim(),
+              category,
+              item_type: "Scrap",
+              weigh_bridge: weighBridge.trim() || "Al-Noor",
+              weight_kg: Number(weightKg) || 0,
+              rate_pkr: Number(ratePkr) || 0,
+              debit_pkr: Number(debitPkr) || 0,
+            }
+          : {
+              supplier: supplier.trim(),
+              category: "Payment",
+              item_type: "Payment",
+              weigh_bridge: "Ledger / Cash",
+              weight_kg: 0,
+              rate_pkr: 0,
+              debit_pkr: Number(debitPkr) || 0,
+            };
+
+      await fetch(`${API_BASE}/api/transactions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      setSupplier("");
+      setWeightKg("");
+      setRatePkr("");
+      setDebitPkr("");
+      showToast(
+        entryMode === "stock"
+          ? `Saved ${liveCalculatedCredit.toLocaleString()} PKR stock entry & ran AI check.`
+          : `Saved ${Number(payload.debit_pkr).toLocaleString()} PKR payment entry.`
+      );
+      await loadOverview(supplierFilter);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleDeleteEntry(entryId: number) {
+    if (!entryId) return;
+    await fetch(`${API_BASE}/api/transactions/${entryId}`, { method: "DELETE" });
+    showToast("Entry removed and balances recalculated.");
+    await loadOverview(supplierFilter);
+  }
+
+  async function handleExcelUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    showToast("Importing & analyzing spreadsheet...");
+    const formData = new FormData();
+    formData.append("file", file);
+
+    try {
+      const res = await fetch(`${API_BASE}/api/upload-excel`, {
+        method: "POST",
+        body: formData,
+      });
+      const result = await res.json();
+      showToast(`Imported ${result.rows_added} rows from ${file.name}.`);
+      await loadOverview(supplierFilter);
+    } catch {
+      showToast("Import failed. Check Excel column format.");
+    }
+  }
+
+  async function handleResetUserData() {
+    await fetch(`${API_BASE}/api/reset-user-data`, { method: "POST" });
+    setSupplierFilter("All");
+    setSearchQuery("");
+    showToast("Ledger cleared. Ready for fresh entries.");
+    await loadOverview("All");
+  }
+
+  function handleExportCsv() {
+    const rows = overview?.export_rows || [];
+    if (!rows.length) return;
+    const headers = Object.keys(rows[0]);
+    const csvLines = [
+      headers.join(","),
+      ...rows.map((r: any) =>
+        headers.map((h) => `"${String(r[h] ?? "").replace(/"/g, '""')}"`).join(",")
+      ),
+    ];
+    const blob = new Blob([csvLines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `steelpulse_khata_${active_supplier.toLowerCase().replace(/\s+/g, "_")}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function applySearchFilter(e: React.FormEvent) {
+    e.preventDefault();
+    setSupplierFilter(searchQuery.trim() ? searchQuery.trim() : "All");
+  }
+
+  if (loading) {
+    return (
+      <main className="min-h-screen bg-[#F8FAFC] text-slate-600 flex items-center justify-center">
+        <div className="text-center space-y-2.5">
+          <div className="w-8 h-8 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-base font-medium">Opening SteelPulse Workspace...</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (!overview) {
+    return (
+      <main className="min-h-screen bg-[#F8FAFC] text-slate-800 flex items-center justify-center p-6 text-center">
+        <div className="bg-white border border-slate-200 rounded-2xl p-8 max-w-md shadow-sm">
+          <h2 className="text-xl font-bold text-slate-900">Backend Engine Offline</h2>
+          <p className="text-sm text-slate-500 mt-2">
+            Start{" "}
+            <code className="bg-slate-100 px-1.5 py-0.5 rounded text-slate-800">
+              fastapi dev main.py
+            </code>{" "}
+            inside your{" "}
+            <code className="bg-slate-100 px-1.5 py-0.5 rounded text-slate-800">Backend</code>{" "}
+            folder, then refresh.
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  const {
+    has_user_data,
+    model_info,
+    kpis,
+    alerts,
+    forecast,
+    monthly_summary,
+    weigh_bridge_summary,
+    category_summary,
+    suppliers,
+    daily_series,
+    recent_entries = [],
+    all_suppliers = [],
+    active_supplier = "All",
+  } = overview;
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 text-[15px]">
+      {/* Top Modern SaaS Navigation Bar with Prominent Brand Title */}
+      <nav className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <div className="w-11 h-11 rounded-2xl bg-emerald-600 text-white flex items-center justify-center font-extrabold text-lg shadow-xs">
+              SP
+            </div>
+            <div>
+              <div className="flex items-center gap-2.5">
+                <span className="font-extrabold text-slate-900 tracking-tight text-2xl sm:text-3xl leading-none">
+                  SteelPulse
+                </span>
+                <span className="text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+                  AI Khata Pro
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-1 hidden sm:block">
+                Smart Industrial Ledger • Trained on {model_info?.training_rows || 0} steel records
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <label className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition">
+              <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+              <span>Import Excel</span>
+              <input
+                type="file"
+                accept=".xlsx,.xls"
+                onChange={handleExcelUpload}
+                className="hidden"
+              />
+            </label>
+
+            {has_user_data && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition"
+                >
+                  <Download className="w-4 h-4 text-indigo-600" />
+                  <span className="hidden sm:inline">Export</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleResetUserData}
+                  className="inline-flex items-center gap-1.5 bg-white hover:bg-rose-50 border border-slate-200 text-rose-600 font-semibold px-3.5 py-2.5 rounded-xl text-sm cursor-pointer transition"
+                  title="Clear all user entries"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </nav>
+
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-7 space-y-6">
+        {toastMsg && (
+          <div className="flex items-center gap-2 bg-emerald-600 text-white text-sm font-medium px-4 py-3 rounded-xl shadow-sm">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{toastMsg}</span>
+          </div>
+        )}
+
+        {/* HERO: Quick Manual Entry Card */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+            <div>
+              <h2 className="text-xl font-bold text-slate-900">Record New Transaction</h2>
+              <p className="text-sm text-slate-500 mt-0.5">
+                Enter weight &amp; rate or cash payout—auto-calculates totals and checks for rate spikes.
+              </p>
+            </div>
+
+            <div className="inline-flex bg-slate-100 p-1 rounded-xl self-start">
+              <button
+                type="button"
+                onClick={() => setEntryMode("stock")}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                  entryMode === "stock"
+                    ? "bg-white text-emerald-700 shadow-2xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <ArrowDownLeft className="w-4 h-4 text-emerald-600" />
+                <span>Stock Purchase (+ Credit)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEntryMode("payment")}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                  entryMode === "payment"
+                    ? "bg-white text-indigo-700 shadow-2xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <ArrowUpRight className="w-4 h-4 text-indigo-600" />
+                <span>Cash Payment (- Debit)</span>
+              </button>
+            </div>
+          </div>
+
+          <form onSubmit={handleSaveManualEntry} className="mt-4 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5">
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                  Supplier / Party Name *
+                </label>
+                <input
+                  type="text"
+                  list="supplier-suggestions"
+                  placeholder="e.g., Ghulam Hussain"
+                  value={supplier}
+                  onChange={(e) => setSupplier(e.target.value)}
+                  className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                  required
+                />
+                <datalist id="supplier-suggestions">
+                  {all_suppliers.map((s: string, idx: number) => (
+                    <option key={idx} value={s} />
+                  ))}
+                </datalist>
+              </div>
+
+              {entryMode === "stock" ? (
+                <>
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                      Material Grade
+                    </label>
+                    <select
+                      value={category}
+                      onChange={(e) => setCategory(e.target.value)}
+                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3 py-2.5 text-sm text-slate-900"
+                    >
+                      <option value="MS">MS Scrap</option>
+                      <option value="Billet">Billet</option>
+                      <option value="Cast Iron">Cast Iron</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                      Net Weight (kg) *
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="4250"
+                      value={weightKg}
+                      onChange={(e) => setWeightKg(e.target.value)}
+                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                      Rate (PKR/kg) *
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="178"
+                      value={ratePkr}
+                      onChange={(e) => setRatePkr(e.target.value)}
+                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                      Kanta / Weigh Bridge
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Al-Noor"
+                      value={weighBridge}
+                      onChange={(e) => setWeighBridge(e.target.value)}
+                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="sm:col-span-2 lg:col-span-4">
+                  <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                    Cash / Bank Paid Amount (PKR) *
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="250000"
+                    value={debitPkr}
+                    onChange={(e) => setDebitPkr(e.target.value)}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                    required
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
+              <div className="text-sm text-slate-600">
+                {entryMode === "stock" ? (
+                  <span>
+                    Auto-Calculated Credit:{" "}
+                    <strong className="text-emerald-700 text-base">
+                      {liveCalculatedCredit.toLocaleString()} PKR
+                    </strong>
+                  </span>
+                ) : (
+                  <span>
+                    Payment Deduction:{" "}
+                    <strong className="text-indigo-700 text-base">
+                      {(Number(debitPkr) || 0).toLocaleString()} PKR
+                    </strong>
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className={`inline-flex items-center justify-center gap-2 rounded-xl font-semibold px-6 py-2.5 text-sm text-white shadow-xs transition cursor-pointer ${
+                  entryMode === "stock"
+                    ? "bg-emerald-600 hover:bg-emerald-500"
+                    : "bg-indigo-600 hover:bg-indigo-500"
+                }`}
+              >
+                <Plus className="w-4 h-4" />
+                <span>{submitting ? "Saving..." : "Save Entry"}</span>
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Financial Summary Cards */}
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs">
+            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wide text-slate-500">
+              <span>Net Khata Balance</span>
+              <Wallet className="w-4 h-4 text-amber-500" />
+            </div>
+            <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-2.5">
+              {kpis.net_balance_pkr.toLocaleString()}{" "}
+              <span className="text-xs font-semibold text-slate-400">PKR</span>
+            </p>
+            <p className="text-xs text-slate-500 mt-1">Credit minus total payments</p>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs">
+            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wide text-slate-500">
+              <span>Total Stock Credit (+)</span>
+              <ArrowDownLeft className="w-4 h-4 text-emerald-600" />
+            </div>
+            <p className="text-2xl sm:text-3xl font-extrabold text-emerald-700 mt-2.5">
+              {kpis.total_credit_pkr.toLocaleString()}{" "}
+              <span className="text-xs font-semibold text-slate-400">PKR</span>
+            </p>
+            <p className="text-xs text-slate-500 mt-1">{kpis.total_entries} recorded slips</p>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs">
+            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wide text-slate-500">
+              <span>Total Paid Out (-)</span>
+              <ArrowUpRight className="w-4 h-4 text-indigo-600" />
+            </div>
+            <p className="text-2xl sm:text-3xl font-extrabold text-indigo-700 mt-2.5">
+              {kpis.total_debit_pkr.toLocaleString()}{" "}
+              <span className="text-xs font-semibold text-slate-400">PKR</span>
+            </p>
+            <p className="text-xs text-slate-500 mt-1">Settled via cash/bank</p>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs">
+            <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wide text-slate-500">
+              <span>Total Steel Volume</span>
+              <Scale className="w-4 h-4 text-slate-600" />
+            </div>
+            <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-2.5">
+              {kpis.total_weight_kg.toLocaleString()}{" "}
+              <span className="text-xs font-semibold text-slate-400">kg</span>
+            </p>
+            <p className="text-xs text-slate-500 mt-1">
+              {(kpis.total_weight_kg / 1000).toFixed(2)} metric tons
+            </p>
+          </div>
+        </section>
+
+        {/* Navigation Tabs + Party Filter */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pt-1">
+          <div className="inline-flex bg-white border border-slate-200 p-1 rounded-xl shadow-2xs self-start">
+            <button
+              type="button"
+              onClick={() => setActiveTab("ledger")}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                activeTab === "ledger"
+                  ? "bg-slate-900 text-white"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <LayoutDashboard className="w-4 h-4" />
+              <span>Khata &amp; Cashflow</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("intelligence")}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                activeTab === "intelligence"
+                  ? "bg-slate-900 text-white"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>AI Alerts &amp; Forecast</span>
+              {alerts.length > 0 && (
+                <span className="ml-1 bg-amber-500 text-white text-xs px-2 py-0.2 rounded-full">
+                  {alerts.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("partners")}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                activeTab === "partners"
+                  ? "bg-slate-900 text-white"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <Users className="w-4 h-4" />
+              <span>Suppliers &amp; Kanta</span>
+            </button>
+          </div>
+
+          <form onSubmit={applySearchFilter} className="flex items-center gap-2">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search party..."
+                className="rounded-xl bg-white border border-slate-200 pl-9 pr-3 py-2 text-sm text-slate-900 w-44 sm:w-56"
+              />
+            </div>
+            <button
+              type="submit"
+              className="rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold px-4 py-2 text-sm cursor-pointer"
+            >
+              Search
+            </button>
+            {active_supplier !== "All" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSupplierFilter("All");
+                  setSearchQuery("");
+                }}
+                className="inline-flex items-center gap-1 rounded-xl bg-white border border-slate-200 text-slate-700 font-medium px-3 py-2 text-sm cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{active_supplier}</span>
+              </button>
+            )}
+          </form>
+        </div>
+
+        {/* TAB 1: KHATA & CASHFLOW */}
+        {activeTab === "ledger" && (
+          <div className="space-y-6">
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs">
+              <div className="mb-4">
+                <h2 className="text-lg font-bold text-slate-900">
+                  Daily Cashflow &amp; Stock Trend
+                </h2>
+                <p className="text-sm text-slate-500">
+                  Showing activity for <strong className="text-slate-700">{active_supplier}</strong>
+                </p>
+              </div>
+              <CleanCashflowChart series={daily_series} />
+            </section>
+
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs">
+              <div className="mb-4">
+                <h2 className="text-lg font-bold text-slate-900">Recent Ledger Entries</h2>
+                <p className="text-sm text-slate-500">
+                  Every manual entry or uploaded row saved in your database
+                </p>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="text-xs font-bold uppercase tracking-wide text-slate-400 border-b border-slate-100">
+                    <tr>
+                      <th className="pb-3">Date</th>
+                      <th className="pb-3">Supplier</th>
+                      <th className="pb-3">Grade / Kanta</th>
+                      <th className="pb-3">Weight &amp; Rate</th>
+                      <th className="pb-3">Credit (+)</th>
+                      <th className="pb-3">Debit (-)</th>
+                      <th className="pb-3 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {recent_entries.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-slate-500 text-sm">
+                          No entries yet. Use the form at the top to add your first entry!
+                        </td>
+                      </tr>
+                    ) : (
+                      recent_entries.map((entry: any) => (
+                        <tr key={entry.id} className="hover:bg-slate-50/80 transition">
+                          <td className="py-3.5 text-slate-500 text-sm">{entry.date}</td>
+                          <td className="py-3.5 font-semibold text-slate-900">{entry.supplier}</td>
+                          <td className="py-3.5 text-sm text-slate-600">
+                            <span className="font-semibold text-slate-800">{entry.category}</span> •{" "}
+                            {entry.weigh_bridge}
+                          </td>
+                          <td className="py-3.5 text-sm text-slate-600">
+                            {Number(entry.weight_kg) > 0
+                              ? `${Number(entry.weight_kg).toLocaleString()} kg @ ${Number(entry.rate_pkr).toLocaleString()} PKR`
+                              : "Cash / Payment"}
+                          </td>
+                          <td className="py-3.5 font-bold text-emerald-700">
+                            {Number(entry.credit_pkr) > 0
+                              ? `+${Number(entry.credit_pkr).toLocaleString()}`
+                              : "—"}
+                          </td>
+                          <td className="py-3.5 font-bold text-indigo-700">
+                            {Number(entry.debit_pkr) > 0
+                              ? `-${Number(entry.debit_pkr).toLocaleString()}`
+                              : "—"}
+                          </td>
+                          <td className="py-3.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteEntry(entry.id)}
+                              className="text-slate-400 hover:text-rose-600 transition cursor-pointer"
+                              title="Delete entry"
+                            >
+                              <Trash2 className="w-4 h-4 inline" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* TAB 2: AI ALERTS & FORECAST */}
+        {activeTab === "intelligence" && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs space-y-4">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-500" />
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">Smart Margin &amp; Pace Alerts</h2>
+                  <p className="text-xs text-slate-500">
+                    Compared against trained Dynamic Steel benchmarks (Test MAE:{" "}
+                    {model_info?.rate_test_mae_pkr ?? "—"} PKR)
+                  </p>
+                </div>
+              </div>
+
+              {alerts.length === 0 ? (
+                <div className="p-6 rounded-xl bg-slate-50 border border-slate-100 text-sm text-slate-500">
+                  {has_user_data
+                    ? "All entries are within healthy rate and volume bounds."
+                    : "Add entries or import an Excel sheet to run AI rate and volume protection."}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {alerts.map((a: any, idx: number) => (
+                    <div
+                      key={idx}
+                      className="p-4 rounded-xl bg-amber-50/60 border border-amber-200/80 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-sm text-slate-900">{a.headline}</span>
+                        <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                          {a.type}
+                        </span>
+                      </div>
+                      <p className="text-sm text-slate-700">{a.detail}</p>
+                      <p className="text-xs font-semibold text-emerald-700">
+                        Tip: {a.recommendation}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs space-y-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">4-Week Cash &amp; Volume Projection</h2>
+                <p className="text-sm text-slate-500">
+                  Model-guided forecast for upcoming weekly intake
+                </p>
+              </div>
+
+              {!forecast || forecast.length === 0 ? (
+                <div className="p-6 rounded-xl bg-slate-50 border border-slate-100 text-sm text-slate-500">
+                  Add entries to generate your 4-week projection.
+                </div>
+              ) : (
+                <div className="space-y-3.5">
+                  {forecast.map((f: any, idx: number) => {
+                    const maxCredit = Math.max(
+                      1,
+                      ...forecast.map((x: any) => Number(x.projected_credit_pkr || 0))
+                    );
+                    const pct = Math.max(
+                      8,
+                      Math.round((Number(f.projected_credit_pkr || 0) / maxCredit) * 100)
+                    );
+                    return (
+                      <div key={idx} className="space-y-1.5">
+                        <div className="flex justify-between text-sm">
+                          <span className="font-semibold text-slate-700">Week of {f.week_start}</span>
+                          <span className="font-bold text-emerald-700">
+                            {Number(f.projected_credit_pkr).toLocaleString()} PKR (
+                            {Number(f.projected_weight_kg).toLocaleString()} kg)
+                          </span>
+                        </div>
+                        <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-500 rounded-full"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(monthly_summary || []).length > 0 && (
+                <div className="pt-4 border-t border-slate-100">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2.5">
+                    Monthly Rollup
+                  </h3>
+                  <div className="space-y-2">
+                    {monthly_summary.map((m: any, i: number) => (
+                      <div
+                        key={i}
+                        className="flex items-center justify-between text-sm bg-slate-50 px-3.5 py-2.5 rounded-xl"
+                      >
+                        <span className="font-semibold text-slate-800">{m.month}</span>
+                        <span className="text-slate-600">
+                          {Number(m.weight_kg).toLocaleString()} kg
+                        </span>
+                        <span className="font-bold text-slate-900">
+                          Net {Number(m.net_pkr).toLocaleString()} PKR
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* TAB 3: SUPPLIERS, KANTA & CATEGORIES */}
+        {activeTab === "partners" && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <section className="lg:col-span-2 bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs">
+              <h2 className="text-lg font-bold text-slate-900 mb-1">Supplier Khata Accounts</h2>
+              <p className="text-sm text-slate-500 mb-4">
+                Click any supplier to filter the entire app to their account
+              </p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="text-xs font-bold uppercase tracking-wide text-slate-400 border-b border-slate-100">
+                    <tr>
+                      <th className="pb-3">Supplier</th>
+                      <th className="pb-3">Avg Rate</th>
+                      <th className="pb-3">Settled</th>
+                      <th className="pb-3">Net Balance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {(suppliers || []).length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="py-6 text-center text-slate-500 text-sm">
+                          No suppliers recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      suppliers.map((s: any, i: number) => (
+                        <tr
+                          key={i}
+                          onClick={() => {
+                            setSupplierFilter(s.Supplier);
+                            setSearchQuery(s.Supplier);
+                            setActiveTab("ledger");
+                          }}
+                          className="hover:bg-slate-50 cursor-pointer transition"
+                        >
+                          <td className="py-3.5 font-semibold text-slate-900">{s.Supplier}</td>
+                          <td className="py-3.5 text-slate-600">
+                            {Number(s["Avg Rate"] || 0) > 0
+                              ? `${Number(s["Avg Rate"]).toLocaleString()} PKR`
+                              : "—"}
+                          </td>
+                          <td className="py-3.5">
+                            <span className="text-xs font-semibold bg-slate-100 text-slate-700 px-2.5 py-0.5 rounded-full">
+                              {Number(s["Settled %"] || 0)}%
+                            </span>
+                          </td>
+                          <td className="py-3.5 font-bold text-amber-700">
+                            {Number(s["Net Balance"]).toLocaleString()} PKR
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <div className="space-y-6">
+              <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs">
+                <h2 className="text-lg font-bold text-slate-900 mb-3">Weigh-Bridge (Kanta)</h2>
+                <div className="space-y-2.5">
+                  {(weigh_bridge_summary || []).length === 0 ? (
+                    <p className="text-sm text-slate-500">No kanta slips yet.</p>
+                  ) : (
+                    weigh_bridge_summary.map((w: any, i: number) => (
+                      <div
+                        key={i}
+                        className="flex items-center justify-between text-sm bg-slate-50 px-3.5 py-2.5 rounded-xl"
+                      >
+                        <div>
+                          <p className="font-semibold text-slate-900">{w.weigh_bridge}</p>
+                          <p className="text-xs text-slate-500">{w.entries} slips</p>
+                        </div>
+                        <span className="font-bold text-emerald-700">
+                          {Number(w.weight_kg).toLocaleString()} kg
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+
+              <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs">
+                <h2 className="text-lg font-bold text-slate-900 mb-3">Material Grades</h2>
+                <div className="space-y-2.5">
+                  {(category_summary || []).length === 0 ? (
+                    <p className="text-sm text-slate-500">No material records yet.</p>
+                  ) : (
+                    category_summary.map((c: any, i: number) => (
+                      <div
+                        key={i}
+                        className="flex items-center justify-between text-sm bg-slate-50 px-3.5 py-2.5 rounded-xl"
+                      >
+                        <span className="font-semibold text-slate-900">{c.category}</span>
+                        <span className="font-bold text-slate-700">
+                          {Number(c.credit_pkr).toLocaleString()} PKR
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

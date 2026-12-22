@@ -1,0 +1,7 @@
+fastapi[standard]
+uvicorn
+pandas
+openpyxl
+scikit-learn
+numpy
+psycopg2-binary

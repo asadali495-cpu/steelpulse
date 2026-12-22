@@ -1,0 +1,8 @@
+Backend/.venv_backend/
+Backend/__pycache__/
+Backend/*.db
+Backend/*.sqlite3
+.env
+Frontend/node_modules/
+Frontend/.next/
+Frontend/out/
