@@ -64,15 +64,39 @@ export async function login(username: string, password: string): Promise<string>
   return json.token as string;
 }
 
-export async function apiFetch(path: string, token: string, init: RequestInit = {}) {
+export type Role = "owner" | "viewer";
+
+export async function fetchRole(token: string): Promise<Role> {
+  const res = await fetch(`${API_BASE}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`Role check failed (${res.status})`);
+  const json = await res.json();
+  return json.role === "owner" ? "owner" : "viewer";
+}
+
+async function readErrorDetail(res: Response, path: string): Promise<string> {
+  try {
+    const json = await res.json();
+    if (typeof json?.detail === "string") return json.detail;
+    if (Array.isArray(json?.detail) && json.detail[0]?.msg) {
+      const field = String(json.detail[0].loc?.slice(-1)[0] ?? "input");
+      return `Invalid ${field}: ${json.detail[0].msg}`;
+    }
+  } catch {}
+  return `Request to ${path} failed (${res.status})`;
+}
+
+export async function apiFetch(path: string, token: string | null, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${token}`);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
   const res = await fetch(`${API_BASE}${path}`, { ...init, headers, cache: "no-store" });
   if (res.status === 401) {
     throw new UnauthorizedError();
   }
   if (!res.ok) {
-    throw new Error(`Request to ${path} failed (${res.status})`);
+    throw new Error(await readErrorDetail(res, path));
   }
   return res.json();
 }

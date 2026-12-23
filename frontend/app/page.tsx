@@ -7,8 +7,10 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Download,
+  Eye,
   FileSpreadsheet,
   LayoutDashboard,
+  Lock,
   LogOut,
   Plus,
   RotateCcw,
@@ -20,10 +22,11 @@ import {
   Users,
   Wallet,
 } from "lucide-react";
-import { LoginScreen } from "@/components/login-screen";
+import { OwnerLoginModal } from "@/components/owner-login-modal";
 import {
   apiFetch,
   clearToken,
+  fetchRole,
   getStoredToken,
   storeToken,
   subscribeToken,
@@ -163,25 +166,47 @@ export default function HomePage() {
     getStoredToken,
     () => undefined
   );
-  const authChecked = storedToken !== undefined;
   const token = storedToken ?? null;
 
+  const [verifiedToken, setVerifiedToken] = useState<string | null>(null);
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const isOwner = token !== null && verifiedToken === token;
+
+  function showToast(msg: string) {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg(""), 4000);
+  }
+
   function handleLogin(newToken: string) {
-    setLoading(true);
     storeToken(newToken);
+    setVerifiedToken(newToken);
+    setLoginOpen(false);
+    showToast("Signed in as owner. Editing is unlocked.");
   }
 
   function handleLogout() {
     clearToken();
-    setOverview(null);
+    setVerifiedToken(null);
+    showToast("Signed out. You are now in view-only mode.");
+  }
+
+  function handleSessionExpired() {
+    clearToken();
+    setVerifiedToken(null);
+    setLoginOpen(true);
+    showToast("Your session expired. Please sign in again.");
   }
 
   async function authedFetch(path: string, init?: RequestInit) {
-    if (!token) throw new UnauthorizedError();
+    if (!token) {
+      setLoginOpen(true);
+      throw new UnauthorizedError();
+    }
     try {
       return await apiFetch(path, token, init);
     } catch (error) {
-      if (error instanceof UnauthorizedError) handleLogout();
+      if (error instanceof UnauthorizedError) handleSessionExpired();
       throw error;
     }
   }
@@ -189,30 +214,58 @@ export default function HomePage() {
   async function loadOverview(activeFilter: string = supplierFilter) {
     try {
       const encoded = encodeURIComponent(activeFilter || "All");
-      const json = await authedFetch(`/api/overview?supplier=${encoded}`);
+      const json = await apiFetch(`/api/overview?supplier=${encoded}`, null);
       setOverview(json);
+      setLoadError("");
     } catch (error) {
-      if (!(error instanceof UnauthorizedError)) {
-        console.error("Error loading overview:", error);
-        setOverview(null);
-      }
+      console.error("Error loading overview:", error);
+      setLoadError(
+        error instanceof UnauthorizedError
+          ? "The backend rejected the request (401). The backend may not be updated to the latest version yet."
+          : error instanceof Error
+            ? error.message
+            : "Network error"
+      );
+      setOverview(null);
     } finally {
       setLoading(false);
     }
   }
 
   useEffect(() => {
-    if (token) loadOverview(supplierFilter);
-  }, [supplierFilter, token]);
+    loadOverview(supplierFilter);
+  }, [supplierFilter]);
 
-  function showToast(msg: string) {
-    setToastMsg(msg);
-    setTimeout(() => setToastMsg(""), 4000);
-  }
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    fetchRole(token)
+      .then((role) => {
+        if (cancelled) return;
+        if (role === "owner") {
+          setVerifiedToken(token);
+        } else {
+          clearToken();
+          setToastMsg("Your session expired. Sign in again to edit.");
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
 
   async function handleSaveManualEntry(e: React.FormEvent) {
     e.preventDefault();
     if (!supplier.trim()) return;
+    if (entryMode === "payment" && !(Number(debitPkr) > 0)) {
+      showToast("Enter a payment amount greater than zero.");
+      return;
+    }
+    if (entryMode === "stock" && !(Number(weightKg) > 0 && Number(ratePkr) > 0)) {
+      showToast("Enter a weight and rate greater than zero.");
+      return;
+    }
     setSubmitting(true);
     try {
       const payload =
@@ -253,7 +306,9 @@ export default function HomePage() {
       );
       await loadOverview(supplierFilter);
     } catch (error) {
-      if (!(error instanceof UnauthorizedError)) showToast("Could not save entry. Please try again.");
+      if (!(error instanceof UnauthorizedError)) {
+        showToast(error instanceof Error ? error.message : "Could not save entry. Please try again.");
+      }
     } finally {
       setSubmitting(false);
     }
@@ -285,7 +340,9 @@ export default function HomePage() {
       showToast(`Imported ${result.rows_added} rows from ${file.name}.`);
       await loadOverview(supplierFilter);
     } catch (error) {
-      if (!(error instanceof UnauthorizedError)) showToast("Import failed. Check Excel column format.");
+      if (!(error instanceof UnauthorizedError)) {
+        showToast(error instanceof Error ? error.message : "Import failed. Check Excel column format.");
+      }
     } finally {
       e.target.value = "";
     }
@@ -327,11 +384,7 @@ export default function HomePage() {
     setSupplierFilter(searchQuery.trim() ? searchQuery.trim() : "All");
   }
 
-  if (authChecked && !token) {
-    return <LoginScreen onLogin={handleLogin} />;
-  }
-
-  if (!authChecked || loading) {
+  if (loading) {
     return (
       <main className="min-h-screen bg-[#F8FAFC] text-slate-600 flex items-center justify-center">
         <div className="text-center space-y-2.5">
@@ -350,6 +403,9 @@ export default function HomePage() {
           <p className="text-sm text-slate-500 mt-2">
             Could not load your ledger from the SteelPulse backend. Please try again in a moment.
           </p>
+          {loadError && (
+            <p className="text-xs text-slate-400 mt-2 break-words">Details: {loadError}</p>
+          )}
           <div className="mt-5 flex items-center justify-center gap-2.5">
             <button
               type="button"
@@ -361,14 +417,6 @@ export default function HomePage() {
             >
               <RotateCcw className="w-4 h-4" />
               Retry
-            </button>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer transition"
-            >
-              <LogOut className="w-4 h-4" />
-              Sign out
             </button>
           </div>
         </div>
@@ -394,6 +442,12 @@ export default function HomePage() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 text-[15px]">
+      <OwnerLoginModal
+        open={loginOpen}
+        onClose={() => setLoginOpen(false)}
+        onLogin={handleLogin}
+      />
+
       {/* Top Modern SaaS Navigation Bar with Prominent Brand Title */}
       <nav className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
@@ -409,6 +463,17 @@ export default function HomePage() {
                 <span className="text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-0.5 rounded-full">
                   AI Khata Pro
                 </span>
+                {isOwner ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold bg-emerald-600 text-white px-2.5 py-0.5 rounded-full">
+                    <Lock className="w-3 h-3" />
+                    Owner
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                    <Eye className="w-3 h-3" />
+                    View Only
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500 mt-1 hidden sm:block">
                 Smart Industrial Ledger • Trained on {model_info?.training_rows || 0} steel records
@@ -417,48 +482,61 @@ export default function HomePage() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            <label className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition">
-              <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-              <span>Import Excel</span>
-              <input
-                type="file"
-                accept=".xlsx,.xls"
-                onChange={handleExcelUpload}
-                className="hidden"
-              />
-            </label>
-
-            {has_user_data && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleExportCsv}
-                  className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition"
-                >
-                  <Download className="w-4 h-4 text-indigo-600" />
-                  <span className="hidden sm:inline">Export</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleResetUserData}
-                  className="inline-flex items-center gap-1.5 bg-white hover:bg-rose-50 border border-slate-200 text-rose-600 font-semibold px-3.5 py-2.5 rounded-xl text-sm cursor-pointer transition"
-                  title="Clear all user entries"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </>
+            {isOwner && (
+              <label className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition">
+                <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                <span>Import Excel</span>
+                <input
+                  type="file"
+                  accept=".xlsx,.xls"
+                  onChange={handleExcelUpload}
+                  className="hidden"
+                />
+              </label>
             )}
 
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-3.5 py-2.5 rounded-xl text-sm cursor-pointer transition"
-              title="Sign out"
-            >
-              <LogOut className="w-4 h-4" />
-              <span className="sr-only">Sign out</span>
-            </button>
+            {has_user_data && (
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition"
+              >
+                <Download className="w-4 h-4 text-indigo-600" />
+                <span className="hidden sm:inline">Export</span>
+              </button>
+            )}
+
+            {isOwner && has_user_data && (
+              <button
+                type="button"
+                onClick={handleResetUserData}
+                className="inline-flex items-center gap-1.5 bg-white hover:bg-rose-50 border border-slate-200 text-rose-600 font-semibold px-3.5 py-2.5 rounded-xl text-sm cursor-pointer transition"
+                title="Clear all user entries"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span className="sr-only">Clear all entries</span>
+              </button>
+            )}
+
+            {isOwner ? (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-3.5 py-2.5 rounded-xl text-sm cursor-pointer transition"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Logout</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setLoginOpen(true)}
+                className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer transition"
+              >
+                <Lock className="w-4 h-4" />
+                <span>Owner Sign In</span>
+              </button>
+            )}
           </div>
         </div>
       </nav>
@@ -471,7 +549,24 @@ export default function HomePage() {
           </div>
         )}
 
+        {!isOwner && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl px-4 py-3 text-sm">
+            <p className="flex items-center gap-2">
+              <Eye className="w-4 h-4 shrink-0" />
+              <span>You are viewing in read-only mode. Sign in as the owner to add, import, or delete entries.</span>
+            </p>
+            <button
+              type="button"
+              onClick={() => setLoginOpen(true)}
+              className="self-start sm:self-auto font-semibold underline underline-offset-2 cursor-pointer"
+            >
+              Owner Sign In
+            </button>
+          </div>
+        )}
+
         {/* HERO: Quick Manual Entry Card */}
+        {isOwner && (
         <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
             <div>
@@ -643,6 +738,7 @@ export default function HomePage() {
             </div>
           </form>
         </section>
+        )}
 
         {/* Financial Summary Cards */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -699,7 +795,7 @@ export default function HomePage() {
 
         {/* Navigation Tabs + Party Filter */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pt-1">
-          <div className="inline-flex bg-white border border-slate-200 p-1 rounded-xl shadow-2xs self-start">
+          <div className="inline-flex max-w-full overflow-x-auto bg-white border border-slate-200 p-1 rounded-xl shadow-2xs self-start">
             <button
               type="button"
               onClick={() => setActiveTab("ledger")}
@@ -811,14 +907,16 @@ export default function HomePage() {
                       <th className="pb-3">Weight &amp; Rate</th>
                       <th className="pb-3">Credit (+)</th>
                       <th className="pb-3">Debit (-)</th>
-                      <th className="pb-3 text-right">Action</th>
+                      {isOwner && <th className="pb-3 text-right">Action</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {recent_entries.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="py-8 text-center text-slate-500 text-sm">
-                          No entries yet. Use the form at the top to add your first entry!
+                        <td colSpan={isOwner ? 7 : 6} className="py-8 text-center text-slate-500 text-sm">
+                          {isOwner
+                            ? "No entries yet. Use the form at the top to add your first entry!"
+                            : "No entries yet."}
                         </td>
                       </tr>
                     ) : (
@@ -845,16 +943,19 @@ export default function HomePage() {
                               ? `-${Number(entry.debit_pkr).toLocaleString()}`
                               : "—"}
                           </td>
-                          <td className="py-3.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteEntry(entry.id)}
-                              className="text-slate-400 hover:text-rose-600 transition cursor-pointer"
-                              title="Delete entry"
-                            >
-                              <Trash2 className="w-4 h-4 inline" />
-                            </button>
-                          </td>
+                          {isOwner && (
+                            <td className="py-3.5 text-right">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteEntry(entry.id)}
+                                className="text-slate-400 hover:text-rose-600 transition cursor-pointer"
+                                title="Delete entry"
+                              >
+                                <Trash2 className="w-4 h-4 inline" />
+                                <span className="sr-only">Delete entry</span>
+                              </button>
+                            </td>
+                          )}
                         </tr>
                       ))
                     )}
