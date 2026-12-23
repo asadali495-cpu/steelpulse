@@ -24,9 +24,11 @@ DB_TARGET = os.getenv("DATABASE_URL") or "steel_ledger.db"
 EXCEL_PATH = "dynamic_steel.xlsx"
 
 OWNER_USERNAME = os.getenv("OWNER_USERNAME", "admin")
-OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "change-me")
-AUTH_SECRET = os.getenv("AUTH_SECRET", "dev-secret-change-in-prod")
+OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "")
+AUTH_SECRET = os.getenv("AUTH_SECRET", "")
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+ROLE_OWNER = "owner"
+ROLE_VIEWER = "viewer"
 
 app = FastAPI(title="Steel Pulse AI Backend")
 
@@ -51,32 +53,65 @@ def _ensure_initialized() -> None:
         MODEL_BUNDLE = train_and_evaluate_reference_model(EXCEL_PATH)
 
 
-def _sign_token(username: str, exp: int) -> str:
-    payload = f"{username}:{exp}"
-    sig = hmac.new(AUTH_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{payload}:{sig}"
+def _owner_auth_configured() -> bool:
+    return bool(OWNER_PASSWORD and AUTH_SECRET)
 
 
-def _verify_token(token: str) -> bool:
+def _sign(payload: str) -> str:
+    return hmac.new(AUTH_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _sign_token(username: str, exp: int, role: str = ROLE_OWNER) -> str:
+    payload = f"{username}:{role}:{exp}"
+    return f"{payload}:{_sign(payload)}"
+
+
+def _read_token_role(token: str) -> Optional[str]:
+    """Return the role carried by a valid, unexpired token, or None if it is not valid."""
+    if not _owner_auth_configured():
+        return None
     try:
-        username, exp_str, sig = token.split(":", 2)
+        payload, sig = token.rsplit(":", 1)
+        username, role, exp_str = payload.rsplit(":", 2)
         exp = int(exp_str)
     except ValueError:
-        return False
+        return None
 
     if exp < int(time.time()):
-        return False
+        return None
+    if not hmac.compare_digest(sig, _sign(payload)):
+        return None
+    if not hmac.compare_digest(username, OWNER_USERNAME):
+        return None
+    return role
 
-    expected = _sign_token(username, exp).split(":", 2)[2]
-    return hmac.compare_digest(sig, expected) and hmac.compare_digest(username, OWNER_USERNAME)
+
+def _bearer_token(authorization: Optional[str]) -> Optional[str]:
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    return authorization.removeprefix("Bearer ").strip() or None
+
+
+def current_role(authorization: Optional[str] = Header(default=None)) -> str:
+    """Read-only access is public; a valid owner token upgrades the caller to owner."""
+    token = _bearer_token(authorization)
+    if token and _read_token_role(token) == ROLE_OWNER:
+        return ROLE_OWNER
+    return ROLE_VIEWER
 
 
 def require_owner(authorization: Optional[str] = Header(default=None)) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
+    """Guard for every mutating endpoint."""
+    if not _owner_auth_configured():
+        raise HTTPException(status_code=503, detail="Owner authentication is not configured")
+    token = _bearer_token(authorization)
+    if not token:
         raise HTTPException(status_code=401, detail="Owner login required")
-    token = authorization.removeprefix("Bearer ").strip()
-    if not _verify_token(token):
+    role = _read_token_role(token)
+    if role is None:
         raise HTTPException(status_code=401, detail="Invalid or expired session")
+    if role != ROLE_OWNER:
+        raise HTTPException(status_code=403, detail="Owner role required")
     return OWNER_USERNAME
 
 
@@ -102,21 +137,26 @@ def root():
 
 @app.post("/api/auth/login")
 def login(payload: LoginRequest):
-    user_ok = hmac.compare_digest(payload.username.strip(), OWNER_USERNAME)
-    pass_ok = hmac.compare_digest(payload.password, OWNER_PASSWORD)
+    if not _owner_auth_configured():
+        raise HTTPException(status_code=503, detail="Owner authentication is not configured")
+
+    user_ok = hmac.compare_digest(payload.username.strip().encode("utf-8"), OWNER_USERNAME.encode("utf-8"))
+    pass_ok = hmac.compare_digest(payload.password.encode("utf-8"), OWNER_PASSWORD.encode("utf-8"))
     if not (user_ok and pass_ok):
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
     exp = int(time.time()) + TOKEN_TTL_SECONDS
-    token = _sign_token(OWNER_USERNAME, exp)
-    return {"token": token, "expires_at": exp, "username": OWNER_USERNAME}
+    token = _sign_token(OWNER_USERNAME, exp, ROLE_OWNER)
+    return {"token": token, "expires_at": exp, "username": OWNER_USERNAME, "role": ROLE_OWNER}
+
+
+@app.get("/api/auth/me")
+def whoami(role: str = Depends(current_role)):
+    return {"role": role}
 
 
 @app.get("/api/overview")
-def get_overview(
-    supplier: str = Query(default="All"),
-    _: str = Depends(require_owner),
-):
+def get_overview(supplier: str = Query(default="All")):
     _ensure_initialized()
     user_df = load_user_dataframe_from_db(DB_TARGET)
     return build_dashboard_payload(user_df, MODEL_BUNDLE, supplier_filter=supplier)

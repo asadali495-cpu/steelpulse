@@ -64,9 +64,21 @@ export async function login(username: string, password: string): Promise<string>
   return json.token as string;
 }
 
-export async function apiFetch(path: string, token: string, init: RequestInit = {}) {
+export type Role = "owner" | "viewer";
+
+export async function fetchRole(token: string): Promise<Role> {
+  const res = await fetch(`${API_BASE}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`Role check failed (${res.status})`);
+  const json = await res.json();
+  return json.role === "owner" ? "owner" : "viewer";
+}
+
+export async function apiFetch(path: string, token: string | null, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${token}`);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
   const res = await fetch(`${API_BASE}${path}`, { ...init, headers, cache: "no-store" });
   if (res.status === 401) {
     throw new UnauthorizedError();
