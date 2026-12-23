@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 import pandas as pd
 
 from analytics import (
@@ -29,6 +29,13 @@ AUTH_SECRET = os.getenv("AUTH_SECRET", "")
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 ROLE_OWNER = "owner"
 ROLE_VIEWER = "viewer"
+
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024  # Vercel rejects request bodies above ~4.5 MB anyway
+MAX_UPLOAD_ROWS = 20_000
+UPLOAD_KNOWN_COLUMNS = {
+    "Date", "Weigh Bridge", "Category", "Weight (kg)", "Rate (PKR)",
+    "Amount Cr (+)", "Amount Dt (-)", "Supplier", "Supiler", "Type",
+}
 
 app = FastAPI(title="Steel Pulse AI Backend")
 
@@ -121,13 +128,21 @@ class LoginRequest(BaseModel):
 
 
 class TransactionCreate(BaseModel):
-    supplier: str
-    category: str
-    item_type: str = "Scrap"
-    weigh_bridge: str = "Al-Noor"
-    weight_kg: float
-    rate_pkr: float
-    debit_pkr: float = 0.0
+    supplier: str = Field(min_length=1, max_length=120)
+    category: str = Field(min_length=1, max_length=60)
+    item_type: str = Field(default="Scrap", max_length=40)
+    weigh_bridge: str = Field(default="Al-Noor", max_length=80)
+    weight_kg: float = Field(ge=0, le=10_000_000)
+    rate_pkr: float = Field(ge=0, le=1_000_000)
+    debit_pkr: float = Field(default=0.0, ge=0, le=1_000_000_000_000)
+
+    @field_validator("supplier", "category", "item_type", "weigh_bridge")
+    @classmethod
+    def _strip_and_require(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
 
 
 @app.get("/")
@@ -202,16 +217,34 @@ def delete_all_transactions(_: str = Depends(require_owner)):
 @app.post("/api/upload-excel")
 async def upload_excel(file: UploadFile = File(...), _: str = Depends(require_owner)):
     _ensure_initialized()
-    content = await file.read()
-    xl = pd.ExcelFile(io.BytesIO(content))
-    sheet_name = (
-        "Dynamic Steel Data"
-        if "Dynamic Steel Data" in xl.sheet_names
-        else xl.sheet_names[0]
-    )
-    uploaded_raw = pd.read_excel(
-        io.BytesIO(content), sheet_name=sheet_name, engine="openpyxl"
-    )
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File is too large (4 MB maximum).")
+
+    try:
+        xl = pd.ExcelFile(io.BytesIO(content), engine="openpyxl")
+        sheet_name = (
+            "Dynamic Steel Data"
+            if "Dynamic Steel Data" in xl.sheet_names
+            else xl.sheet_names[0]
+        )
+        uploaded_raw = pd.read_excel(xl, sheet_name=sheet_name)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not read this file. Upload a valid .xlsx spreadsheet.")
+
+    columns = {str(c).strip() for c in uploaded_raw.columns}
+    if not columns & UPLOAD_KNOWN_COLUMNS:
+        raise HTTPException(
+            status_code=400,
+            detail="No recognised columns found. Expected headers such as Date, Supplier, Category, Weight (kg), Rate (PKR), Amount Cr (+), Amount Dt (-).",
+        )
+    if uploaded_raw.empty:
+        raise HTTPException(status_code=400, detail="The spreadsheet has no rows.")
+    if len(uploaded_raw) > MAX_UPLOAD_ROWS:
+        raise HTTPException(status_code=413, detail=f"Too many rows ({MAX_UPLOAD_ROWS:,} maximum).")
+
     added_count = save_user_dataframe_to_db(uploaded_raw, DB_TARGET)
     return {"status": "uploaded", "rows_added": int(added_count)}
 

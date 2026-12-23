@@ -76,6 +76,18 @@ export async function fetchRole(token: string): Promise<Role> {
   return json.role === "owner" ? "owner" : "viewer";
 }
 
+async function readErrorDetail(res: Response, path: string): Promise<string> {
+  try {
+    const json = await res.json();
+    if (typeof json?.detail === "string") return json.detail;
+    if (Array.isArray(json?.detail) && json.detail[0]?.msg) {
+      const field = String(json.detail[0].loc?.slice(-1)[0] ?? "input");
+      return `Invalid ${field}: ${json.detail[0].msg}`;
+    }
+  } catch {}
+  return `Request to ${path} failed (${res.status})`;
+}
+
 export async function apiFetch(path: string, token: string | null, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -84,7 +96,7 @@ export async function apiFetch(path: string, token: string | null, init: Request
     throw new UnauthorizedError();
   }
   if (!res.ok) {
-    throw new Error(`Request to ${path} failed (${res.status})`);
+    throw new Error(await readErrorDetail(res, path));
   }
   return res.json();
 }

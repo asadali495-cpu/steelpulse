@@ -170,6 +170,7 @@ export default function HomePage() {
 
   const [verifiedToken, setVerifiedToken] = useState<string | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const isOwner = token !== null && verifiedToken === token;
 
   function showToast(msg: string) {
@@ -215,8 +216,16 @@ export default function HomePage() {
       const encoded = encodeURIComponent(activeFilter || "All");
       const json = await apiFetch(`/api/overview?supplier=${encoded}`, null);
       setOverview(json);
+      setLoadError("");
     } catch (error) {
       console.error("Error loading overview:", error);
+      setLoadError(
+        error instanceof UnauthorizedError
+          ? "The backend rejected the request (401). The backend may not be updated to the latest version yet."
+          : error instanceof Error
+            ? error.message
+            : "Network error"
+      );
       setOverview(null);
     } finally {
       setLoading(false);
@@ -249,6 +258,14 @@ export default function HomePage() {
   async function handleSaveManualEntry(e: React.FormEvent) {
     e.preventDefault();
     if (!supplier.trim()) return;
+    if (entryMode === "payment" && !(Number(debitPkr) > 0)) {
+      showToast("Enter a payment amount greater than zero.");
+      return;
+    }
+    if (entryMode === "stock" && !(Number(weightKg) > 0 && Number(ratePkr) > 0)) {
+      showToast("Enter a weight and rate greater than zero.");
+      return;
+    }
     setSubmitting(true);
     try {
       const payload =
@@ -289,7 +306,9 @@ export default function HomePage() {
       );
       await loadOverview(supplierFilter);
     } catch (error) {
-      if (!(error instanceof UnauthorizedError)) showToast("Could not save entry. Please try again.");
+      if (!(error instanceof UnauthorizedError)) {
+        showToast(error instanceof Error ? error.message : "Could not save entry. Please try again.");
+      }
     } finally {
       setSubmitting(false);
     }
@@ -321,7 +340,9 @@ export default function HomePage() {
       showToast(`Imported ${result.rows_added} rows from ${file.name}.`);
       await loadOverview(supplierFilter);
     } catch (error) {
-      if (!(error instanceof UnauthorizedError)) showToast("Import failed. Check Excel column format.");
+      if (!(error instanceof UnauthorizedError)) {
+        showToast(error instanceof Error ? error.message : "Import failed. Check Excel column format.");
+      }
     } finally {
       e.target.value = "";
     }
@@ -382,6 +403,9 @@ export default function HomePage() {
           <p className="text-sm text-slate-500 mt-2">
             Could not load your ledger from the SteelPulse backend. Please try again in a moment.
           </p>
+          {loadError && (
+            <p className="text-xs text-slate-400 mt-2 break-words">Details: {loadError}</p>
+          )}
           <div className="mt-5 flex items-center justify-center gap-2.5">
             <button
               type="button"
