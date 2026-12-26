@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
@@ -20,16 +20,17 @@ from sqlalchemy.engine import Engine
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./steelpulse.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./steelpulse.db").strip()
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
 elif DATABASE_URL.startswith("postgresql://") and "+psycopg" not in DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
+SKIP_INIT_DB = os.getenv("SKIP_INIT_DB", "0").strip().lower() in {"1", "true", "yes"}
 AUTH_SECRET = os.getenv("STEELPULSE_AUTH_SECRET", "change-me-in-production-env")
 TOKEN_TTL_HOURS = int(os.getenv("STEELPULSE_TOKEN_TTL_HOURS", "168"))
 ALLOWED_ORIGINS = [
-    origin.strip()
+    origin.strip().rstrip("/")
     for origin in os.getenv(
         "CORS_ORIGINS",
         "http://localhost:3000,http://127.0.0.1:3000",
@@ -38,7 +39,12 @@ ALLOWED_ORIGINS = [
 ]
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine: Engine = create_engine(DATABASE_URL, future=True, connect_args=connect_args)
+engine: Engine = create_engine(
+    DATABASE_URL,
+    future=True,
+    pool_pre_ping=True,
+    connect_args=connect_args,
+)
 
 app = FastAPI(title="SteelPulse API", version="1.0.0")
 app.add_middleware(
@@ -49,9 +55,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.get("/health")
 def health() -> Dict[str, Any]:
     return {"status": "ok", "service": "steelpulse-backend"}
+
 
 # ---------------------------------------------------------------------------
 # Auth & Crypto Helpers
@@ -132,61 +140,60 @@ def init_db() -> None:
     is_sqlite = DATABASE_URL.startswith("sqlite")
     pk_sql = "INTEGER PRIMARY KEY AUTOINCREMENT" if is_sqlite else "SERIAL PRIMARY KEY"
 
-    with engine.begin() as conn:
-        conn.execute(
-            text(
-                f"""
-                CREATE TABLE IF NOT EXISTS users (
-                    id {pk_sql},
-                    email VARCHAR(255) NOT NULL UNIQUE,
-                    full_name VARCHAR(255) NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
+    statements = [
+        f"""
+        CREATE TABLE IF NOT EXISTS users (
+            id {pk_sql},
+            email VARCHAR(255) NOT NULL UNIQUE,
+            full_name VARCHAR(255) NOT NULL,
+            password_hash TEXT NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-        conn.execute(
-            text(
-                f"""
-                CREATE TABLE IF NOT EXISTS workbooks (
-                    id {pk_sql},
-                    user_id INTEGER NOT NULL,
-                    name VARCHAR(255) NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS workbooks (
+            id {pk_sql},
+            user_id INTEGER NOT NULL,
+            name VARCHAR(255) NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-        conn.execute(
-            text(
-                f"""
-                CREATE TABLE IF NOT EXISTS transactions (
-                    id {pk_sql},
-                    user_id INTEGER NOT NULL,
-                    workbook_id INTEGER,
-                    tx_date VARCHAR(32) NOT NULL,
-                    weigh_bridge VARCHAR(128) DEFAULT '',
-                    category VARCHAR(128) DEFAULT 'Scrap',
-                    weight_kg DOUBLE PRECISION DEFAULT 0,
-                    rate_pkr DOUBLE PRECISION DEFAULT 0,
-                    credit_pkr DOUBLE PRECISION DEFAULT 0,
-                    debit_pkr DOUBLE PRECISION DEFAULT 0,
-                    supplier VARCHAR(255) DEFAULT 'Unknown',
-                    tx_type VARCHAR(64) DEFAULT 'Scrap',
-                    extra_json TEXT DEFAULT '{{}}',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS transactions (
+            id {pk_sql},
+            user_id INTEGER NOT NULL,
+            workbook_id INTEGER,
+            tx_date VARCHAR(32) NOT NULL,
+            weigh_bridge VARCHAR(128) DEFAULT '',
+            category VARCHAR(128) DEFAULT 'Scrap',
+            weight_kg DOUBLE PRECISION DEFAULT 0,
+            rate_pkr DOUBLE PRECISION DEFAULT 0,
+            credit_pkr DOUBLE PRECISION DEFAULT 0,
+            debit_pkr DOUBLE PRECISION DEFAULT 0,
+            supplier VARCHAR(255) DEFAULT 'Unknown',
+            tx_type VARCHAR(64) DEFAULT 'Scrap',
+            extra_json TEXT DEFAULT '{{}}',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-        conn.execute(
-            text("CREATE INDEX IF NOT EXISTS idx_wb_user ON workbooks (user_id)")
-        )
-        conn.execute(
-            text("CREATE INDEX IF NOT EXISTS idx_tx_user_wb_date ON transactions (user_id, workbook_id, tx_date)")
-        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_wb_user ON workbooks (user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_tx_user_wb_date ON transactions (user_id, workbook_id, tx_date)",
+    ]
+
+    for stmt in statements:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(stmt))
+        except Exception as exc:
+            msg = str(exc).lower()
+            if (
+                "pg_type_typname_nsp_index" in msg
+                or "already exists" in msg
+                or "duplicate key" in msg
+            ):
+                continue
+            raise
 
 
 def assert_workbook_owner(user_id: int, workbook_id: int) -> None:
@@ -215,7 +222,12 @@ def assert_transaction_owner(user_id: int, entry_id: int) -> None:
 
 @app.on_event("startup")
 def on_startup() -> None:
-    init_db()
+    if SKIP_INIT_DB:
+        return
+    try:
+        init_db()
+    except Exception as exc:
+        print(f"[startup-db-warning] {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +501,6 @@ async def upload_excel(
             }
         )
 
-    # Atomic insert: either all rows land for this user or none do
     with engine.begin() as conn:
         for rec in records:
             conn.execute(
