@@ -22,7 +22,9 @@ from sqlalchemy.engine import Engine
 # ---------------------------------------------------------------------------
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./steelpulse.db")
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://") and "+psycopg" not in DATABASE_URL:
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 AUTH_SECRET = os.getenv("STEELPULSE_AUTH_SECRET", "change-me-in-production-env")
 TOKEN_TTL_HOURS = int(os.getenv("STEELPULSE_TOKEN_TTL_HOURS", "168"))
