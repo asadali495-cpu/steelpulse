@@ -11,14 +11,19 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 import pandas as pd
 
 from analytics import (
     build_dashboard_payload,
     clear_user_db,
+    create_user_workbook,
     delete_user_entry,
+    delete_user_workbook,
+    export_dataframe_to_xlsx_bytes,
     init_user_db,
+    list_user_workbooks,
     load_user_dataframe_from_db,
     save_user_dataframe_to_db,
     train_and_evaluate_reference_model,
@@ -306,6 +311,18 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class WorkbookCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Workbook name must not be blank")
+        return value
+
+
 class TransactionCreate(BaseModel):
     supplier: str = Field(min_length=1, max_length=120)
     category: str = Field(min_length=1, max_length=60)
@@ -314,6 +331,7 @@ class TransactionCreate(BaseModel):
     weight_kg: float = Field(ge=0, le=10_000_000)
     rate_pkr: float = Field(ge=0, le=1_000_000)
     debit_pkr: float = Field(default=0.0, ge=0, le=1_000_000_000_000)
+    workbook_id: Optional[int] = None
 
     @field_validator("supplier", "category", "item_type", "weigh_bridge")
     @classmethod
@@ -400,10 +418,64 @@ def whoami(session: Optional[Tuple[int, str, str]] = Depends(current_session)):
     return {"authenticated": True, "user_id": user_id, "username": username, "role": role}
 
 
-@app.get("/api/overview")
-def get_overview(supplier: str = Query(default="All")):
+@app.get("/api/workbooks")
+def get_workbooks(session: Tuple[int, str, str] = Depends(require_authenticated_user)):
     _ensure_initialized()
-    user_df = load_user_dataframe_from_db(DB_TARGET)
+    user_id, _, _ = session
+    return {"workbooks": list_user_workbooks(user_id, DB_TARGET)}
+
+
+@app.post("/api/workbooks")
+def create_workbook(
+    payload: WorkbookCreate,
+    session: Tuple[int, str, str] = Depends(require_authenticated_user),
+):
+    _ensure_initialized()
+    user_id, _, _ = session
+    wb = create_user_workbook(user_id=user_id, name=payload.name, source_type="manual", db_path=DB_TARGET)
+    return {"status": "created", "workbook": wb}
+
+
+@app.delete("/api/workbooks/{workbook_id}")
+def remove_workbook(
+    workbook_id: int,
+    session: Tuple[int, str, str] = Depends(require_authenticated_user),
+):
+    _ensure_initialized()
+    user_id, _, _ = session
+    deleted = delete_user_workbook(workbook_id=workbook_id, user_id=user_id, db_path=DB_TARGET)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Workbook not found")
+    return {"status": "deleted", "id": workbook_id}
+
+
+@app.get("/api/workbooks/{workbook_id}/export.xlsx")
+def export_workbook_xlsx(
+    workbook_id: int,
+    session: Tuple[int, str, str] = Depends(require_authenticated_user),
+):
+    _ensure_initialized()
+    user_id, _, _ = session
+    wb_filter = None if workbook_id == 0 else workbook_id
+    df = load_user_dataframe_from_db(DB_TARGET, user_id=user_id, workbook_id=wb_filter)
+    xlsx_bytes = export_dataframe_to_xlsx_bytes(df)
+    filename = "steelpulse_all_entries.xlsx" if wb_filter is None else f"steelpulse_workbook_{workbook_id}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/overview")
+def get_overview(
+    supplier: str = Query(default="All"),
+    workbook_id: Optional[int] = Query(default=None),
+    session: Optional[Tuple[int, str, str]] = Depends(current_session),
+):
+    _ensure_initialized()
+    target_uid = session[0] if session else 0
+    user_df = load_user_dataframe_from_db(DB_TARGET, user_id=target_uid, workbook_id=workbook_id)
     return build_dashboard_payload(user_df, MODEL_BUNDLE, supplier_filter=supplier)
 
 
@@ -428,7 +500,7 @@ def create_transaction(
             "Type": payload.item_type,
         }
     ])
-    save_user_dataframe_to_db(new_row, DB_TARGET)
+    save_user_dataframe_to_db(new_row, DB_TARGET, user_id=user_id, workbook_id=payload.workbook_id)
     return {"status": "saved", "credit_pkr": credit_amount, "created_by": username, "role": role}
 
 
@@ -438,7 +510,12 @@ def remove_transaction(
     session: Tuple[int, str, str] = Depends(require_authenticated_user),
 ):
     _ensure_initialized()
-    deleted = delete_user_entry(entry_id, DB_TARGET)
+    user_id, _, role = session
+    deleted = delete_user_entry(
+        entry_id,
+        DB_TARGET,
+        user_id=None if role == ROLE_OWNER else user_id,
+    )
     if not deleted:
         raise HTTPException(status_code=404, detail="Entry not found")
     return {"status": "deleted", "id": entry_id}
@@ -454,10 +531,11 @@ def delete_all_transactions(_: Tuple[int, str, str] = Depends(require_owner)):
 @app.post("/api/upload-excel")
 async def upload_excel(
     file: UploadFile = File(...),
+    workbook_id: Optional[int] = Query(default=None),
     session: Tuple[int, str, str] = Depends(require_authenticated_user),
 ):
     _ensure_initialized()
-    _, username, _ = session
+    user_id, username, _ = session
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     if not content:
         raise HTTPException(status_code=400, detail="The uploaded file is empty.")
@@ -486,8 +564,30 @@ async def upload_excel(
     if len(uploaded_raw) > MAX_UPLOAD_ROWS:
         raise HTTPException(status_code=413, detail=f"Too many rows ({MAX_UPLOAD_ROWS:,} maximum).")
 
-    added_count = save_user_dataframe_to_db(uploaded_raw, DB_TARGET)
-    return {"status": "uploaded", "rows_added": int(added_count), "uploaded_by": username}
+    target_wb_id = workbook_id
+    if target_wb_id is None:
+        wb = create_user_workbook(
+            user_id=user_id,
+            name=file.filename or "Uploaded Spreadsheet",
+            source_type="excel_upload",
+            original_filename=file.filename,
+            row_count=int(len(uploaded_raw)),
+            db_path=DB_TARGET,
+        )
+        target_wb_id = wb["id"]
+
+    added_count = save_user_dataframe_to_db(
+        uploaded_raw,
+        DB_TARGET,
+        user_id=user_id,
+        workbook_id=target_wb_id,
+    )
+    return {
+        "status": "uploaded",
+        "rows_added": int(added_count),
+        "uploaded_by": username,
+        "workbook_id": target_wb_id,
+    }
 
 
 @app.post("/api/reset-user-data")

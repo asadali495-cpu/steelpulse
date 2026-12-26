@@ -9,6 +9,7 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  FolderOpen,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -34,6 +35,18 @@ import {
 } from "@/lib/api";
 
 type Role = "owner" | "user" | "viewer";
+
+interface WorkbookItem {
+  id: number;
+  name: string;
+  source_type: string;
+  original_filename?: string | null;
+  row_count: number;
+  created_at: number;
+  live_entries: number;
+}
+
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
 
 function CleanCashflowChart({ series }: { series: any[] }) {
   if (!series || series.length === 0) {
@@ -148,7 +161,12 @@ export default function HomePage() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [toastMsg, setToastMsg] = useState("");
-  const [activeTab, setActiveTab] = useState<"ledger" | "intelligence" | "partners">("ledger");
+  const [activeTab, setActiveTab] = useState<"ledger" | "intelligence" | "partners" | "files">("ledger");
+
+  const [workbooks, setWorkbooks] = useState<WorkbookItem[]>([]);
+  const [activeWorkbookId, setActiveWorkbookId] = useState<number | null>(null);
+  const [newWorkbookName, setNewWorkbookName] = useState("");
+  const [creatingWorkbook, setCreatingWorkbook] = useState(false);
 
   const [supplierFilter, setSupplierFilter] = useState("All");
   const [searchQuery, setSearchQuery] = useState("");
@@ -209,6 +227,8 @@ export default function HomePage() {
     setVerifiedToken(null);
     setAccountRole("viewer");
     setAccountUsername("");
+    setWorkbooks([]);
+    setActiveWorkbookId(null);
     if (typeof window !== "undefined") {
       window.localStorage.removeItem("steelpulse_session_meta");
     }
@@ -220,6 +240,8 @@ export default function HomePage() {
     setVerifiedToken(null);
     setAccountRole("viewer");
     setAccountUsername("");
+    setWorkbooks([]);
+    setActiveWorkbookId(null);
     setLoginOpen(true);
     showToast("Your session expired. Please sign in again.");
   }
@@ -237,10 +259,27 @@ export default function HomePage() {
     }
   }
 
-  async function loadOverview(activeFilter: string = supplierFilter) {
+  async function loadWorkbooks(authToken: string | null = token) {
+    if (!authToken) {
+      setWorkbooks([]);
+      return;
+    }
+    try {
+      const data = await apiFetch("/api/workbooks", authToken);
+      setWorkbooks(Array.isArray(data?.workbooks) ? data.workbooks : []);
+    } catch {
+      // ignore if backend not yet migrated
+    }
+  }
+
+  async function loadOverview(
+    activeFilter: string = supplierFilter,
+    wbId: number | null = activeWorkbookId
+  ) {
     try {
       const encoded = encodeURIComponent(activeFilter || "All");
-      const json = await apiFetch(`/api/overview?supplier=${encoded}`, token);
+      const wbQuery = wbId !== null ? `&workbook_id=${wbId}` : "";
+      const json = await apiFetch(`/api/overview?supplier=${encoded}${wbQuery}`, token);
       setOverview(json);
       setLoadError("");
     } catch (error) {
@@ -259,14 +298,15 @@ export default function HomePage() {
   }
 
   useEffect(() => {
-    loadOverview(supplierFilter);
-  }, [supplierFilter, token]);
+    loadOverview(supplierFilter, activeWorkbookId);
+  }, [supplierFilter, activeWorkbookId, token]);
 
   useEffect(() => {
     if (!token) {
       setVerifiedToken(null);
       setAccountRole("viewer");
       setAccountUsername("");
+      setWorkbooks([]);
       return;
     }
 
@@ -290,6 +330,7 @@ export default function HomePage() {
           setVerifiedToken(token);
           setAccountRole(me.role);
           if (me.username) setAccountUsername(String(me.username));
+          loadWorkbooks(token);
           return;
         }
         return fetchRole(token).then((role) => {
@@ -297,6 +338,7 @@ export default function HomePage() {
           if (role === "owner") {
             setVerifiedToken(token);
             setAccountRole("owner");
+            loadWorkbooks(token);
           } else {
             clearToken();
             setAccountRole("viewer");
@@ -310,6 +352,81 @@ export default function HomePage() {
       cancelled = true;
     };
   }, [token]);
+
+  async function handleCreateWorkbook(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newWorkbookName.trim()) return;
+    setCreatingWorkbook(true);
+    try {
+      const res = await authedFetch("/api/workbooks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: newWorkbookName.trim() }),
+      });
+      const created: WorkbookItem | undefined = res?.workbook;
+      setNewWorkbookName("");
+      await loadWorkbooks(token);
+      if (created?.id) {
+        setActiveWorkbookId(created.id);
+      }
+      showToast(`Created workbook "${created?.name || "New File"}".`);
+    } catch (error) {
+      if (!(error instanceof UnauthorizedError)) {
+        showToast(error instanceof Error ? error.message : "Could not create workbook.");
+      }
+    } finally {
+      setCreatingWorkbook(false);
+    }
+  }
+
+  async function handleDeleteWorkbook(wbId: number, name: string) {
+    try {
+      await authedFetch(`/api/workbooks/${wbId}`, { method: "DELETE" });
+      if (activeWorkbookId === wbId) {
+        setActiveWorkbookId(null);
+      }
+      await loadWorkbooks(token);
+      await loadOverview(supplierFilter, activeWorkbookId === wbId ? null : activeWorkbookId);
+      showToast(`Deleted "${name}".`);
+    } catch (error) {
+      if (!(error instanceof UnauthorizedError)) {
+        showToast("Could not delete workbook.");
+      }
+    }
+  }
+
+  async function handleDownloadXlsx(wbId: number | null, label?: string) {
+    if (!token) {
+      setLoginOpen(true);
+      return;
+    }
+    try {
+      const targetId = wbId ?? 0;
+      const res = await fetch(`${API_BASE}/api/workbooks/${targetId}/export.xlsx`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        return;
+      }
+      if (!res.ok) {
+        throw new Error("Could not generate Excel file.");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const safeName = (label || (wbId ? `workbook_${wbId}` : "all_entries"))
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "_");
+      link.href = url;
+      link.download = `steelpulse_${safeName}.xlsx`;
+      link.click();
+      URL.revokeObjectURL(url);
+      showToast("Downloaded Excel (.xlsx) file.");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "Excel export failed.");
+    }
+  }
 
   async function handleSaveManualEntry(e: React.FormEvent) {
     e.preventDefault();
@@ -334,6 +451,7 @@ export default function HomePage() {
               weight_kg: Number(weightKg) || 0,
               rate_pkr: Number(ratePkr) || 0,
               debit_pkr: Number(debitPkr) || 0,
+              workbook_id: activeWorkbookId,
             }
           : {
               supplier: supplier.trim(),
@@ -343,6 +461,7 @@ export default function HomePage() {
               weight_kg: 0,
               rate_pkr: 0,
               debit_pkr: Number(debitPkr) || 0,
+              workbook_id: activeWorkbookId,
             };
 
       await authedFetch(`/api/transactions`, {
@@ -360,7 +479,10 @@ export default function HomePage() {
           ? `Saved ${liveCalculatedCredit.toLocaleString()} PKR stock entry & ran AI check.`
           : `Saved ${Number(payload.debit_pkr).toLocaleString()} PKR payment entry.`
       );
-      await loadOverview(supplierFilter);
+      await Promise.all([
+        loadOverview(supplierFilter, activeWorkbookId),
+        loadWorkbooks(token),
+      ]);
     } catch (error) {
       if (!(error instanceof UnauthorizedError)) {
         showToast(error instanceof Error ? error.message : "Could not save entry. Please try again.");
@@ -375,7 +497,10 @@ export default function HomePage() {
     try {
       await authedFetch(`/api/transactions/${entryId}`, { method: "DELETE" });
       showToast("Entry removed and balances recalculated.");
-      await loadOverview(supplierFilter);
+      await Promise.all([
+        loadOverview(supplierFilter, activeWorkbookId),
+        loadWorkbooks(token),
+      ]);
     } catch (error) {
       if (!(error instanceof UnauthorizedError)) showToast("Could not delete entry.");
     }
@@ -387,14 +512,22 @@ export default function HomePage() {
     showToast("Importing & analyzing spreadsheet...");
     const formData = new FormData();
     formData.append("file", file);
+    const wbQuery = activeWorkbookId !== null ? `?workbook_id=${activeWorkbookId}` : "";
 
     try {
-      const result = await authedFetch(`/api/upload-excel`, {
+      const result = await authedFetch(`/api/upload-excel${wbQuery}`, {
         method: "POST",
         body: formData,
       });
+      const targetWbId = typeof result?.workbook_id === "number" ? result.workbook_id : activeWorkbookId;
+      if (targetWbId !== null) {
+        setActiveWorkbookId(targetWbId);
+      }
       showToast(`Imported ${result.rows_added} rows from ${file.name}.`);
-      await loadOverview(supplierFilter);
+      await Promise.all([
+        loadOverview(supplierFilter, targetWbId),
+        loadWorkbooks(token),
+      ]);
     } catch (error) {
       if (!(error instanceof UnauthorizedError)) {
         showToast(error instanceof Error ? error.message : "Import failed. Check Excel column format.");
@@ -408,9 +541,10 @@ export default function HomePage() {
     try {
       await authedFetch(`/api/reset-user-data`, { method: "POST" });
       setSupplierFilter("All");
+      setActiveWorkbookId(null);
       setSearchQuery("");
       showToast("Ledger cleared. Ready for fresh entries.");
-      await loadOverview("All");
+      await Promise.all([loadOverview("All", null), loadWorkbooks(token)]);
     } catch (error) {
       if (!(error instanceof UnauthorizedError)) showToast("Could not clear ledger.");
     }
@@ -467,7 +601,7 @@ export default function HomePage() {
               type="button"
               onClick={() => {
                 setLoading(true);
-                loadOverview(supplierFilter);
+                loadOverview(supplierFilter, activeWorkbookId);
               }}
               className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer transition"
             >
@@ -495,6 +629,8 @@ export default function HomePage() {
     all_suppliers = [],
     active_supplier = "All",
   } = overview;
+
+  const activeWorkbook = workbooks.find((w) => w.id === activeWorkbookId) || null;
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 text-[15px]">
@@ -542,7 +678,7 @@ export default function HomePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
             {isAuthenticated && (
               <label className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition">
                 <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
@@ -556,6 +692,17 @@ export default function HomePage() {
               </label>
             )}
 
+            {isAuthenticated && has_user_data && (
+              <button
+                type="button"
+                onClick={() => handleDownloadXlsx(activeWorkbookId, activeWorkbook?.name)}
+                className="inline-flex items-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-semibold px-3.5 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                <span className="hidden sm:inline">Download .xlsx</span>
+              </button>
+            )}
+
             {has_user_data && (
               <button
                 type="button"
@@ -563,7 +710,7 @@ export default function HomePage() {
                 className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition"
               >
                 <Download className="w-4 h-4 text-indigo-600" />
-                <span className="hidden sm:inline">Export</span>
+                <span className="hidden sm:inline">CSV</span>
               </button>
             )}
 
@@ -626,179 +773,215 @@ export default function HomePage() {
           </div>
         )}
 
+        {/* Workbook Switcher Strip for Signed-In Users */}
+        {isAuthenticated && (
+          <section className="bg-white border border-slate-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <FolderOpen className="w-4 h-4 text-emerald-600" />
+              <span className="text-sm font-semibold text-slate-700">Active Workbook:</span>
+              <select
+                value={activeWorkbookId ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setActiveWorkbookId(val === "" ? null : Number(val));
+                }}
+                className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-emerald-500 focus:outline-none"
+              >
+                <option value="">All My Entries</option>
+                {workbooks.map((wb) => (
+                  <option key={wb.id} value={wb.id}>
+                    {wb.name} ({wb.live_entries} rows)
+                  </option>
+                ))}
+              </select>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab("files")}
+              className="text-sm font-semibold text-emerald-700 hover:underline self-start sm:self-auto cursor-pointer"
+            >
+              Manage Files &amp; History ({workbooks.length})
+            </button>
+          </section>
+        )}
+
         {/* HERO: Quick Manual Entry Card */}
         {isAuthenticated && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
-            <div>
-              <h2 className="text-xl font-bold text-slate-900">Record New Transaction</h2>
-              <p className="text-sm text-slate-500 mt-0.5">
-                Enter weight &amp; rate or cash payout—auto-calculates totals and checks for rate spikes.
-              </p>
-            </div>
-
-            <div className="inline-flex bg-slate-100 p-1 rounded-xl self-start">
-              <button
-                type="button"
-                onClick={() => setEntryMode("stock")}
-                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
-                  entryMode === "stock"
-                    ? "bg-white text-emerald-700 shadow-2xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                <ArrowDownLeft className="w-4 h-4 text-emerald-600" />
-                <span>Stock Purchase (+ Credit)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setEntryMode("payment")}
-                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
-                  entryMode === "payment"
-                    ? "bg-white text-indigo-700 shadow-2xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                <ArrowUpRight className="w-4 h-4 text-indigo-600" />
-                <span>Cash Payment (- Debit)</span>
-              </button>
-            </div>
-          </div>
-
-          <form onSubmit={handleSaveManualEntry} className="mt-4 space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5">
-              <div className="lg:col-span-2">
-                <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
-                  Supplier / Party Name *
-                </label>
-                <input
-                  type="text"
-                  list="supplier-suggestions"
-                  placeholder="e.g., Ghulam Hussain"
-                  value={supplier}
-                  onChange={(e) => setSupplier(e.target.value)}
-                  className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
-                  required
-                />
-                <datalist id="supplier-suggestions">
-                  {all_suppliers.map((s: string, idx: number) => (
-                    <option key={idx} value={s} />
-                  ))}
-                </datalist>
+          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+              <div>
+                <h2 className="text-xl font-bold text-slate-900">Record New Transaction</h2>
+                <p className="text-sm text-slate-500 mt-0.5">
+                  Saving into{" "}
+                  <strong className="text-slate-700">
+                    {activeWorkbook ? activeWorkbook.name : "All My Entries"}
+                  </strong>{" "}
+                  • auto-calculates totals and checks for rate spikes.
+                </p>
               </div>
 
-              {entryMode === "stock" ? (
-                <>
-                  <div>
-                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
-                      Material Grade
-                    </label>
-                    <select
-                      value={category}
-                      onChange={(e) => setCategory(e.target.value)}
-                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3 py-2.5 text-sm text-slate-900"
-                    >
-                      <option value="MS">MS Scrap</option>
-                      <option value="Billet">Billet</option>
-                      <option value="Cast Iron">Cast Iron</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
-                      Net Weight (kg) *
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      placeholder="4250"
-                      value={weightKg}
-                      onChange={(e) => setWeightKg(e.target.value)}
-                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
-                      required
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
-                      Rate (PKR/kg) *
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      placeholder="178"
-                      value={ratePkr}
-                      onChange={(e) => setRatePkr(e.target.value)}
-                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
-                      required
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
-                      Kanta / Weigh Bridge
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Al-Noor"
-                      value={weighBridge}
-                      onChange={(e) => setWeighBridge(e.target.value)}
-                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
-                    />
-                  </div>
-                </>
-              ) : (
-                <div className="sm:col-span-2 lg:col-span-4">
-                  <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
-                    Cash / Bank Paid Amount (PKR) *
-                  </label>
-                  <input
-                    type="number"
-                    step="any"
-                    placeholder="250000"
-                    value={debitPkr}
-                    onChange={(e) => setDebitPkr(e.target.value)}
-                    className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
-                    required
-                  />
-                </div>
-              )}
+              <div className="inline-flex bg-slate-100 p-1 rounded-xl self-start">
+                <button
+                  type="button"
+                  onClick={() => setEntryMode("stock")}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                    entryMode === "stock"
+                      ? "bg-white text-emerald-700 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <ArrowDownLeft className="w-4 h-4 text-emerald-600" />
+                  <span>Stock Purchase (+ Credit)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEntryMode("payment")}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                    entryMode === "payment"
+                      ? "bg-white text-indigo-700 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <ArrowUpRight className="w-4 h-4 text-indigo-600" />
+                  <span>Cash Payment (- Debit)</span>
+                </button>
+              </div>
             </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
-              <div className="text-sm text-slate-600">
+            <form onSubmit={handleSaveManualEntry} className="mt-4 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5">
+                <div className="lg:col-span-2">
+                  <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                    Supplier / Party Name *
+                  </label>
+                  <input
+                    type="text"
+                    list="supplier-suggestions"
+                    placeholder="e.g., Ghulam Hussain"
+                    value={supplier}
+                    onChange={(e) => setSupplier(e.target.value)}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                    required
+                  />
+                  <datalist id="supplier-suggestions">
+                    {all_suppliers.map((s: string, idx: number) => (
+                      <option key={idx} value={s} />
+                    ))}
+                  </datalist>
+                </div>
+
                 {entryMode === "stock" ? (
-                  <span>
-                    Auto-Calculated Credit:{" "}
-                    <strong className="text-emerald-700 text-base">
-                      {liveCalculatedCredit.toLocaleString()} PKR
-                    </strong>
-                  </span>
+                  <>
+                    <div>
+                      <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                        Material Grade
+                      </label>
+                      <select
+                        value={category}
+                        onChange={(e) => setCategory(e.target.value)}
+                        className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3 py-2.5 text-sm text-slate-900"
+                      >
+                        <option value="MS">MS Scrap</option>
+                        <option value="Billet">Billet</option>
+                        <option value="Cast Iron">Cast Iron</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                        Net Weight (kg) *
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        placeholder="4250"
+                        value={weightKg}
+                        onChange={(e) => setWeightKg(e.target.value)}
+                        className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                        Rate (PKR/kg) *
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        placeholder="178"
+                        value={ratePkr}
+                        onChange={(e) => setRatePkr(e.target.value)}
+                        className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                        Kanta / Weigh Bridge
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Al-Noor"
+                        value={weighBridge}
+                        onChange={(e) => setWeighBridge(e.target.value)}
+                        className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                      />
+                    </div>
+                  </>
                 ) : (
-                  <span>
-                    Payment Deduction:{" "}
-                    <strong className="text-indigo-700 text-base">
-                      {(Number(debitPkr) || 0).toLocaleString()} PKR
-                    </strong>
-                  </span>
+                  <div className="sm:col-span-2 lg:col-span-4">
+                    <label className="block text-xs font-bold uppercase tracking-wide text-slate-500 mb-1.5">
+                      Cash / Bank Paid Amount (PKR) *
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="250000"
+                      value={debitPkr}
+                      onChange={(e) => setDebitPkr(e.target.value)}
+                      className="w-full rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-500 focus:outline-none px-3.5 py-2.5 text-sm text-slate-900"
+                      required
+                    />
+                  </div>
                 )}
               </div>
 
-              <button
-                type="submit"
-                disabled={submitting}
-                className={`inline-flex items-center justify-center gap-2 rounded-xl font-semibold px-6 py-2.5 text-sm text-white shadow-xs transition cursor-pointer ${
-                  entryMode === "stock"
-                    ? "bg-emerald-600 hover:bg-emerald-500"
-                    : "bg-indigo-600 hover:bg-indigo-500"
-                }`}
-              >
-                <Plus className="w-4 h-4" />
-                <span>{submitting ? "Saving..." : "Save Entry"}</span>
-              </button>
-            </div>
-          </form>
-        </section>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
+                <div className="text-sm text-slate-600">
+                  {entryMode === "stock" ? (
+                    <span>
+                      Auto-Calculated Credit:{" "}
+                      <strong className="text-emerald-700 text-base">
+                        {liveCalculatedCredit.toLocaleString()} PKR
+                      </strong>
+                    </span>
+                  ) : (
+                    <span>
+                      Payment Deduction:{" "}
+                      <strong className="text-indigo-700 text-base">
+                        {(Number(debitPkr) || 0).toLocaleString()} PKR
+                      </strong>
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className={`inline-flex items-center justify-center gap-2 rounded-xl font-semibold px-6 py-2.5 text-sm text-white shadow-xs transition cursor-pointer ${
+                    entryMode === "stock"
+                      ? "bg-emerald-600 hover:bg-emerald-500"
+                      : "bg-indigo-600 hover:bg-indigo-500"
+                  }`}
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{submitting ? "Saving..." : "Save Entry"}</span>
+                </button>
+              </div>
+            </form>
+          </section>
         )}
 
         {/* Financial Summary Cards */}
@@ -900,6 +1083,21 @@ export default function HomePage() {
               <Users className="w-4 h-4" />
               <span>Suppliers &amp; Kanta</span>
             </button>
+
+            {isAuthenticated && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("files")}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                  activeTab === "files"
+                    ? "bg-slate-900 text-white"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <FolderOpen className="w-4 h-4" />
+                <span>Files &amp; History</span>
+              </button>
+            )}
           </div>
 
           <form onSubmit={applySearchFilter} className="flex items-center gap-2">
@@ -945,6 +1143,7 @@ export default function HomePage() {
                 </h2>
                 <p className="text-sm text-slate-500">
                   Showing activity for <strong className="text-slate-700">{active_supplier}</strong>
+                  {activeWorkbook ? ` in ${activeWorkbook.name}` : ""}
                 </p>
               </div>
               <CleanCashflowChart series={daily_series} />
@@ -954,7 +1153,7 @@ export default function HomePage() {
               <div className="mb-4">
                 <h2 className="text-lg font-bold text-slate-900">Recent Ledger Entries</h2>
                 <p className="text-sm text-slate-500">
-                  Every manual entry or uploaded row saved in your database
+                  Every manual entry or uploaded row saved in your account
                 </p>
               </div>
 
@@ -1247,6 +1446,121 @@ export default function HomePage() {
               </section>
             </div>
           </div>
+        )}
+
+        {/* TAB 4: FILES & UPLOAD HISTORY */}
+        {activeTab === "files" && isAuthenticated && (
+          <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Your Files &amp; Workbooks</h2>
+                <p className="text-sm text-slate-500">
+                  Create separate ledgers, review uploaded Excel files, and download any workbook as `.xlsx`.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleDownloadXlsx(null, "all_entries")}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 px-4 py-2 text-sm font-semibold text-slate-800 cursor-pointer self-start"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                <span>Export All (.xlsx)</span>
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateWorkbook} className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="text"
+                value={newWorkbookName}
+                onChange={(e) => setNewWorkbookName(e.target.value)}
+                placeholder="New workbook name (e.g., Dec 2026 Yard)"
+                className="flex-1 rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-sm text-slate-900 focus:bg-white focus:border-emerald-500 focus:outline-none"
+                required
+              />
+              <button
+                type="submit"
+                disabled={creatingWorkbook}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{creatingWorkbook ? "Creating..." : "Create Workbook"}</span>
+              </button>
+            </form>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="text-xs font-bold uppercase tracking-wide text-slate-400 border-b border-slate-100">
+                  <tr>
+                    <th className="pb-3">Workbook / File</th>
+                    <th className="pb-3">Type</th>
+                    <th className="pb-3">Live Entries</th>
+                    <th className="pb-3">Created</th>
+                    <th className="pb-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {workbooks.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-slate-500 text-sm">
+                        No workbooks yet. Create one above or import an Excel file.
+                      </td>
+                    </tr>
+                  ) : (
+                    workbooks.map((wb) => (
+                      <tr key={wb.id} className="hover:bg-slate-50/80 transition">
+                        <td className="py-3.5">
+                          <p className="font-semibold text-slate-900">{wb.name}</p>
+                          {wb.original_filename && (
+                            <p className="text-xs text-slate-500">{wb.original_filename}</p>
+                          )}
+                        </td>
+                        <td className="py-3.5">
+                          <span className="text-xs font-semibold bg-slate-100 text-slate-700 px-2.5 py-0.5 rounded-full">
+                            {wb.source_type === "excel_upload" ? "Excel Import" : "Manual"}
+                          </span>
+                        </td>
+                        <td className="py-3.5 text-slate-700 font-semibold">{wb.live_entries}</td>
+                        <td className="py-3.5 text-slate-500 text-xs">
+                          {wb.created_at
+                            ? new Date(wb.created_at * 1000).toLocaleDateString()
+                            : "—"}
+                        </td>
+                        <td className="py-3.5 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveWorkbookId(wb.id);
+                              setActiveTab("ledger");
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>Open</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadXlsx(wb.id, wb.name)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>.xlsx</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteWorkbook(wb.id, wb.name)}
+                            className="inline-flex items-center justify-center rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 px-2.5 py-1.5 text-xs font-semibold cursor-pointer"
+                            title="Delete workbook"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
         )}
       </main>
     </div>

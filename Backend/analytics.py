@@ -1,5 +1,9 @@
+import io
 import os
 import sqlite3
+import time
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LinearRegression
@@ -141,9 +145,23 @@ def init_user_db(db_path: str = DB_PATH) -> None:
         if _is_postgres():
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS user_workbooks (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    name TEXT NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'manual',
+                    original_filename TEXT,
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    created_at BIGINT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS user_transactions (
                     id SERIAL PRIMARY KEY,
                     user_id INTEGER NOT NULL DEFAULT 0,
+                    workbook_id INTEGER,
                     tx_date TEXT NOT NULL,
                     weigh_bridge TEXT,
                     category TEXT,
@@ -156,16 +174,32 @@ def init_user_db(db_path: str = DB_PATH) -> None:
                 )
                 """
             )
-            # Safe migration for existing tables created before multi-user support
             cur.execute(
                 "ALTER TABLE user_transactions ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 0"
             )
+            cur.execute(
+                "ALTER TABLE user_transactions ADD COLUMN IF NOT EXISTS workbook_id INTEGER"
+            )
         else:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_workbooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    name TEXT NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'manual',
+                    original_filename TEXT,
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS user_transactions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER NOT NULL DEFAULT 0,
+                    workbook_id INTEGER,
                     tx_date TEXT NOT NULL,
                     weigh_bridge TEXT,
                     category TEXT,
@@ -183,12 +217,125 @@ def init_user_db(db_path: str = DB_PATH) -> None:
                 cur.execute(
                     "ALTER TABLE user_transactions ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0"
                 )
+            if "workbook_id" not in cols:
+                cur.execute(
+                    "ALTER TABLE user_transactions ADD COLUMN workbook_id INTEGER"
+                )
         conn.commit()
     finally:
         conn.close()
 
 
-def clear_user_db(db_path: str = DB_PATH, user_id: int | None = None) -> None:
+def create_user_workbook(
+    user_id: int,
+    name: str,
+    source_type: str = "manual",
+    original_filename: Optional[str] = None,
+    row_count: int = 0,
+    db_path: str = DB_PATH,
+) -> dict:
+    clean_name = name.strip()[:120] or "Untitled Workbook"
+    now = int(time.time())
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        ph = "%s" if _is_postgres() else "?"
+        if _is_postgres():
+            cur.execute(
+                f"""
+                INSERT INTO user_workbooks (user_id, name, source_type, original_filename, row_count, created_at)
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                RETURNING id, name, source_type, original_filename, row_count, created_at
+                """,
+                (int(user_id), clean_name, source_type, original_filename, int(row_count), now),
+            )
+            row = cur.fetchone()
+        else:
+            cur.execute(
+                f"""
+                INSERT INTO user_workbooks (user_id, name, source_type, original_filename, row_count, created_at)
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                """,
+                (int(user_id), clean_name, source_type, original_filename, int(row_count), now),
+            )
+            wb_id = cur.lastrowid
+            row = (wb_id, clean_name, source_type, original_filename, int(row_count), now)
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "id": int(row[0]),
+        "name": str(row[1]),
+        "source_type": str(row[2]),
+        "original_filename": row[3],
+        "row_count": int(row[4]),
+        "created_at": int(row[5]),
+    }
+
+
+def list_user_workbooks(user_id: int, db_path: str = DB_PATH) -> list[dict]:
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        ph = "%s" if _is_postgres() else "?"
+        cur.execute(
+            f"""
+            SELECT
+                w.id,
+                w.name,
+                w.source_type,
+                w.original_filename,
+                w.row_count,
+                w.created_at,
+                COUNT(t.id) AS live_entries
+            FROM user_workbooks w
+            LEFT JOIN user_transactions t
+                ON t.workbook_id = w.id AND t.user_id = w.user_id
+            WHERE w.user_id = {ph}
+            GROUP BY w.id, w.name, w.source_type, w.original_filename, w.row_count, w.created_at
+            ORDER BY w.created_at DESC, w.id DESC
+            """,
+            (int(user_id),),
+        )
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+
+    return [
+        {
+            "id": int(r[0]),
+            "name": str(r[1]),
+            "source_type": str(r[2]),
+            "original_filename": r[3],
+            "row_count": int(r[4] or 0),
+            "created_at": int(r[5] or 0),
+            "live_entries": int(r[6] or 0),
+        }
+        for r in rows
+    ]
+
+
+def delete_user_workbook(workbook_id: int, user_id: int, db_path: str = DB_PATH) -> bool:
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        ph = "%s" if _is_postgres() else "?"
+        cur.execute(
+            f"DELETE FROM user_transactions WHERE workbook_id = {ph} AND user_id = {ph}",
+            (int(workbook_id), int(user_id)),
+        )
+        cur.execute(
+            f"DELETE FROM user_workbooks WHERE id = {ph} AND user_id = {ph}",
+            (int(workbook_id), int(user_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def clear_user_db(db_path: str = DB_PATH, user_id: Optional[int] = None) -> None:
     conn = _get_conn()
     try:
         cur = conn.cursor()
@@ -205,7 +352,7 @@ def clear_user_db(db_path: str = DB_PATH, user_id: int | None = None) -> None:
         conn.close()
 
 
-def delete_user_entry(entry_id: int, db_path: str = DB_PATH, user_id: int | None = None) -> bool:
+def delete_user_entry(entry_id: int, db_path: str = DB_PATH, user_id: Optional[int] = None) -> bool:
     conn = _get_conn()
     try:
         cur = conn.cursor()
@@ -223,11 +370,17 @@ def delete_user_entry(entry_id: int, db_path: str = DB_PATH, user_id: int | None
         conn.close()
 
 
-def save_user_dataframe_to_db(df: pd.DataFrame, db_path: str = DB_PATH, user_id: int = 0) -> int:
+def save_user_dataframe_to_db(
+    df: pd.DataFrame,
+    db_path: str = DB_PATH,
+    user_id: int = 0,
+    workbook_id: Optional[int] = None,
+) -> int:
     cleaned = normalize_dataframe(df)
     rows = [
         (
             int(user_id),
+            int(workbook_id) if workbook_id is not None else None,
             row["Date"].strftime("%Y-%m-%d"),
             row["Weigh Bridge"],
             row["Category"],
@@ -247,9 +400,9 @@ def save_user_dataframe_to_db(df: pd.DataFrame, db_path: str = DB_PATH, user_id:
         cur.executemany(
             f"""
             INSERT INTO user_transactions (
-                user_id, tx_date, weigh_bridge, category, weight_kg, rate_pkr,
+                user_id, workbook_id, tx_date, weigh_bridge, category, weight_kg, rate_pkr,
                 amount_cr, amount_dt, supplier, item_type
-            ) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            ) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             """,
             rows,
         )
@@ -259,10 +412,20 @@ def save_user_dataframe_to_db(df: pd.DataFrame, db_path: str = DB_PATH, user_id:
         conn.close()
 
 
-def load_user_dataframe_from_db(db_path: str = DB_PATH, user_id: int = 0) -> pd.DataFrame:
+def load_user_dataframe_from_db(
+    db_path: str = DB_PATH,
+    user_id: int = 0,
+    workbook_id: Optional[int] = None,
+) -> pd.DataFrame:
     conn = _get_conn()
     try:
         ph = "%s" if _is_postgres() else "?"
+        where_sql = f"WHERE user_id = {ph}"
+        params: list = [int(user_id)]
+        if workbook_id is not None:
+            where_sql += f" AND workbook_id = {ph}"
+            params.append(int(workbook_id))
+
         sql = f"""
             SELECT
                 id,
@@ -276,20 +439,43 @@ def load_user_dataframe_from_db(db_path: str = DB_PATH, user_id: int = 0) -> pd.
                 supplier AS "Supplier",
                 item_type AS "Type"
             FROM user_transactions
-            WHERE user_id = {ph}
+            {where_sql}
             ORDER BY tx_date ASC, id ASC
         """
         if _is_postgres():
             cur = conn.cursor()
-            cur.execute(sql, (int(user_id),))
+            cur.execute(sql, tuple(params))
             rows = cur.fetchall()
             cols = [desc[0] for desc in cur.description]
             query_df = pd.DataFrame(rows, columns=cols)
         else:
-            query_df = pd.read_sql_query(sql, conn, params=(int(user_id),))
+            query_df = pd.read_sql_query(sql, conn, params=tuple(params))
     finally:
         conn.close()
     return normalize_dataframe(query_df)
+
+
+def export_dataframe_to_xlsx_bytes(df: pd.DataFrame) -> bytes:
+    cleaned = normalize_dataframe(df)
+    export_cols = [
+        "Date",
+        "Supplier",
+        "Category",
+        "Type",
+        "Weigh Bridge",
+        "Weight (kg)",
+        "Rate (PKR)",
+        "Amount Cr (+)",
+        "Amount Dt (-)",
+    ]
+    out_df = cleaned[export_cols].copy()
+    out_df["Date"] = out_df["Date"].dt.strftime("%Y-%m-%d")
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        out_df.to_excel(writer, sheet_name="Dynamic Steel Data", index=False)
+    buf.seek(0)
+    return buf.getvalue()
 
 
 def build_dashboard_payload(
