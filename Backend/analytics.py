@@ -143,6 +143,7 @@ def init_user_db(db_path: str = DB_PATH) -> None:
                 """
                 CREATE TABLE IF NOT EXISTS user_transactions (
                     id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL DEFAULT 0,
                     tx_date TEXT NOT NULL,
                     weigh_bridge TEXT,
                     category TEXT,
@@ -155,11 +156,16 @@ def init_user_db(db_path: str = DB_PATH) -> None:
                 )
                 """
             )
+            # Safe migration for existing tables created before multi-user support
+            cur.execute(
+                "ALTER TABLE user_transactions ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 0"
+            )
         else:
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS user_transactions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 0,
                     tx_date TEXT NOT NULL,
                     weigh_bridge TEXT,
                     category TEXT,
@@ -172,40 +178,56 @@ def init_user_db(db_path: str = DB_PATH) -> None:
                 )
                 """
             )
+            cols = [row[1] for row in cur.execute("PRAGMA table_info(user_transactions)").fetchall()]
+            if "user_id" not in cols:
+                cur.execute(
+                    "ALTER TABLE user_transactions ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0"
+                )
         conn.commit()
     finally:
         conn.close()
 
 
-def clear_user_db(db_path: str = DB_PATH) -> None:
+def clear_user_db(db_path: str = DB_PATH, user_id: int | None = None) -> None:
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        if _is_postgres():
-            cur.execute("TRUNCATE TABLE user_transactions RESTART IDENTITY")
+        ph = "%s" if _is_postgres() else "?"
+        if user_id is None:
+            if _is_postgres():
+                cur.execute("TRUNCATE TABLE user_transactions RESTART IDENTITY")
+            else:
+                cur.execute("DELETE FROM user_transactions")
         else:
-            cur.execute("DELETE FROM user_transactions")
+            cur.execute(f"DELETE FROM user_transactions WHERE user_id = {ph}", (user_id,))
         conn.commit()
     finally:
         conn.close()
 
 
-def delete_user_entry(entry_id: int, db_path: str = DB_PATH) -> bool:
+def delete_user_entry(entry_id: int, db_path: str = DB_PATH, user_id: int | None = None) -> bool:
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        placeholder = "%s" if _is_postgres() else "?"
-        cur.execute(f"DELETE FROM user_transactions WHERE id = {placeholder}", (entry_id,))
+        ph = "%s" if _is_postgres() else "?"
+        if user_id is None:
+            cur.execute(f"DELETE FROM user_transactions WHERE id = {ph}", (entry_id,))
+        else:
+            cur.execute(
+                f"DELETE FROM user_transactions WHERE id = {ph} AND user_id = {ph}",
+                (entry_id, user_id),
+            )
         conn.commit()
         return cur.rowcount > 0
     finally:
         conn.close()
 
 
-def save_user_dataframe_to_db(df: pd.DataFrame, db_path: str = DB_PATH) -> int:
+def save_user_dataframe_to_db(df: pd.DataFrame, db_path: str = DB_PATH, user_id: int = 0) -> int:
     cleaned = normalize_dataframe(df)
     rows = [
         (
+            int(user_id),
             row["Date"].strftime("%Y-%m-%d"),
             row["Weigh Bridge"],
             row["Category"],
@@ -225,9 +247,9 @@ def save_user_dataframe_to_db(df: pd.DataFrame, db_path: str = DB_PATH) -> int:
         cur.executemany(
             f"""
             INSERT INTO user_transactions (
-                tx_date, weigh_bridge, category, weight_kg, rate_pkr,
+                user_id, tx_date, weigh_bridge, category, weight_kg, rate_pkr,
                 amount_cr, amount_dt, supplier, item_type
-            ) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            ) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             """,
             rows,
         )
@@ -237,10 +259,11 @@ def save_user_dataframe_to_db(df: pd.DataFrame, db_path: str = DB_PATH) -> int:
         conn.close()
 
 
-def load_user_dataframe_from_db(db_path: str = DB_PATH) -> pd.DataFrame:
+def load_user_dataframe_from_db(db_path: str = DB_PATH, user_id: int = 0) -> pd.DataFrame:
     conn = _get_conn()
     try:
-        sql = """
+        ph = "%s" if _is_postgres() else "?"
+        sql = f"""
             SELECT
                 id,
                 tx_date AS "Date",
@@ -253,16 +276,17 @@ def load_user_dataframe_from_db(db_path: str = DB_PATH) -> pd.DataFrame:
                 supplier AS "Supplier",
                 item_type AS "Type"
             FROM user_transactions
+            WHERE user_id = {ph}
             ORDER BY tx_date ASC, id ASC
         """
         if _is_postgres():
             cur = conn.cursor()
-            cur.execute(sql)
+            cur.execute(sql, (int(user_id),))
             rows = cur.fetchall()
             cols = [desc[0] for desc in cur.description]
             query_df = pd.DataFrame(rows, columns=cols)
         else:
-            query_df = pd.read_sql_query(sql, conn)
+            query_df = pd.read_sql_query(sql, conn, params=(int(user_id),))
     finally:
         conn.close()
     return normalize_dataframe(query_df)
