@@ -33,6 +33,8 @@ import {
   UnauthorizedError,
 } from "@/lib/api";
 
+type Role = "owner" | "user" | "viewer";
+
 function CleanCashflowChart({ series }: { series: any[] }) {
   if (!series || series.length === 0) {
     return (
@@ -169,31 +171,55 @@ export default function HomePage() {
   const token = storedToken ?? null;
 
   const [verifiedToken, setVerifiedToken] = useState<string | null>(null);
+  const [accountRole, setAccountRole] = useState<Role>("viewer");
+  const [accountUsername, setAccountUsername] = useState<string>("");
   const [loginOpen, setLoginOpen] = useState(false);
   const [loadError, setLoadError] = useState("");
-  const isOwner = token !== null && verifiedToken === token;
+
+  const isAuthenticated = token !== null && verifiedToken === token && accountRole !== "viewer";
+  const isOwner = isAuthenticated && accountRole === "owner";
 
   function showToast(msg: string) {
     setToastMsg(msg);
     setTimeout(() => setToastMsg(""), 4000);
   }
 
-  function handleLogin(newToken: string) {
+  function handleLogin(newToken: string, meta?: { username?: string; role?: Role }) {
     storeToken(newToken);
     setVerifiedToken(newToken);
+    const nextRole: Role = meta?.role === "owner" ? "owner" : "user";
+    setAccountRole(nextRole);
+    setAccountUsername(meta?.username || (nextRole === "owner" ? "Owner" : "Member"));
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(
+        "steelpulse_session_meta",
+        JSON.stringify({ username: meta?.username || "", role: nextRole })
+      );
+    }
     setLoginOpen(false);
-    showToast("Signed in as owner. Editing is unlocked.");
+    showToast(
+      nextRole === "owner"
+        ? "Signed in as owner. Full access unlocked."
+        : `Signed in as ${meta?.username || "user"}. You can add entries and import sheets.`
+    );
   }
 
   function handleLogout() {
     clearToken();
     setVerifiedToken(null);
+    setAccountRole("viewer");
+    setAccountUsername("");
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem("steelpulse_session_meta");
+    }
     showToast("Signed out. You are now in view-only mode.");
   }
 
   function handleSessionExpired() {
     clearToken();
     setVerifiedToken(null);
+    setAccountRole("viewer");
+    setAccountUsername("");
     setLoginOpen(true);
     showToast("Your session expired. Please sign in again.");
   }
@@ -214,7 +240,7 @@ export default function HomePage() {
   async function loadOverview(activeFilter: string = supplierFilter) {
     try {
       const encoded = encodeURIComponent(activeFilter || "All");
-      const json = await apiFetch(`/api/overview?supplier=${encoded}`, null);
+      const json = await apiFetch(`/api/overview?supplier=${encoded}`, token);
       setOverview(json);
       setLoadError("");
     } catch (error) {
@@ -234,22 +260,52 @@ export default function HomePage() {
 
   useEffect(() => {
     loadOverview(supplierFilter);
-  }, [supplierFilter]);
+  }, [supplierFilter, token]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!token) {
+      setVerifiedToken(null);
+      setAccountRole("viewer");
+      setAccountUsername("");
+      return;
+    }
+
     let cancelled = false;
-    fetchRole(token)
-      .then((role) => {
-        if (cancelled) return;
-        if (role === "owner") {
-          setVerifiedToken(token);
-        } else {
-          clearToken();
-          setToastMsg("Your session expired. Sign in again to edit.");
+    if (typeof window !== "undefined") {
+      try {
+        const raw = window.localStorage.getItem("steelpulse_session_meta");
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.username) setAccountUsername(String(parsed.username));
         }
+      } catch {
+        // ignore storage parse error
+      }
+    }
+
+    apiFetch("/api/auth/me", token)
+      .then((me: any) => {
+        if (cancelled) return;
+        if (me?.authenticated && (me?.role === "owner" || me?.role === "user")) {
+          setVerifiedToken(token);
+          setAccountRole(me.role);
+          if (me.username) setAccountUsername(String(me.username));
+          return;
+        }
+        return fetchRole(token).then((role) => {
+          if (cancelled) return;
+          if (role === "owner") {
+            setVerifiedToken(token);
+            setAccountRole("owner");
+          } else {
+            clearToken();
+            setAccountRole("viewer");
+            setToastMsg("Your session expired. Sign in again to edit.");
+          }
+        });
       })
       .catch(() => {});
+
     return () => {
       cancelled = true;
     };
@@ -456,7 +512,7 @@ export default function HomePage() {
               SP
             </div>
             <div>
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 flex-wrap">
                 <span className="font-extrabold text-slate-900 tracking-tight text-2xl sm:text-3xl leading-none">
                   SteelPulse
                 </span>
@@ -466,7 +522,12 @@ export default function HomePage() {
                 {isOwner ? (
                   <span className="inline-flex items-center gap-1 text-xs font-semibold bg-emerald-600 text-white px-2.5 py-0.5 rounded-full">
                     <Lock className="w-3 h-3" />
-                    Owner
+                    Owner{accountUsername ? ` (${accountUsername})` : ""}
+                  </span>
+                ) : isAuthenticated ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold bg-sky-50 text-sky-700 border border-sky-200 px-2.5 py-0.5 rounded-full">
+                    <Users className="w-3 h-3" />
+                    {accountUsername || "User"}
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 px-2.5 py-0.5 rounded-full">
@@ -482,7 +543,7 @@ export default function HomePage() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            {isOwner && (
+            {isAuthenticated && (
               <label className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer shadow-2xs transition">
                 <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
                 <span>Import Excel</span>
@@ -518,7 +579,7 @@ export default function HomePage() {
               </button>
             )}
 
-            {isOwner ? (
+            {isAuthenticated ? (
               <button
                 type="button"
                 onClick={handleLogout}
@@ -534,7 +595,7 @@ export default function HomePage() {
                 className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2.5 rounded-xl text-sm cursor-pointer transition"
               >
                 <Lock className="w-4 h-4" />
-                <span>Owner Sign In</span>
+                <span>Sign In / Register</span>
               </button>
             )}
           </div>
@@ -549,24 +610,24 @@ export default function HomePage() {
           </div>
         )}
 
-        {!isOwner && (
+        {!isAuthenticated && (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl px-4 py-3 text-sm">
             <p className="flex items-center gap-2">
               <Eye className="w-4 h-4 shrink-0" />
-              <span>You are viewing in read-only mode. Sign in as the owner to add, import, or delete entries.</span>
+              <span>You are viewing in read-only mode. Sign in or create an account to add or import entries.</span>
             </p>
             <button
               type="button"
               onClick={() => setLoginOpen(true)}
               className="self-start sm:self-auto font-semibold underline underline-offset-2 cursor-pointer"
             >
-              Owner Sign In
+              Sign In / Create Account
             </button>
           </div>
         )}
 
         {/* HERO: Quick Manual Entry Card */}
-        {isOwner && (
+        {isAuthenticated && (
         <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
             <div>
@@ -907,14 +968,14 @@ export default function HomePage() {
                       <th className="pb-3">Weight &amp; Rate</th>
                       <th className="pb-3">Credit (+)</th>
                       <th className="pb-3">Debit (-)</th>
-                      {isOwner && <th className="pb-3 text-right">Action</th>}
+                      {isAuthenticated && <th className="pb-3 text-right">Action</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {recent_entries.length === 0 ? (
                       <tr>
-                        <td colSpan={isOwner ? 7 : 6} className="py-8 text-center text-slate-500 text-sm">
-                          {isOwner
+                        <td colSpan={isAuthenticated ? 7 : 6} className="py-8 text-center text-slate-500 text-sm">
+                          {isAuthenticated
                             ? "No entries yet. Use the form at the top to add your first entry!"
                             : "No entries yet."}
                         </td>
@@ -943,7 +1004,7 @@ export default function HomePage() {
                               ? `-${Number(entry.debit_pkr).toLocaleString()}`
                               : "—"}
                           </td>
-                          {isOwner && (
+                          {isAuthenticated && (
                             <td className="py-3.5 text-right">
                               <button
                                 type="button"
