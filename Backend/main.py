@@ -47,6 +47,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.get("/health")
+def health() -> Dict[str, Any]:
+    return {"status": "ok", "service": "steelpulse-backend"}
+
 # ---------------------------------------------------------------------------
 # Auth & Crypto Helpers
 # ---------------------------------------------------------------------------
