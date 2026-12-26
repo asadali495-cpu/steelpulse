@@ -140,60 +140,83 @@ def init_db() -> None:
     is_sqlite = DATABASE_URL.startswith("sqlite")
     pk_sql = "INTEGER PRIMARY KEY AUTOINCREMENT" if is_sqlite else "SERIAL PRIMARY KEY"
 
-    statements = [
-        f"""
-        CREATE TABLE IF NOT EXISTS users (
-            id {pk_sql},
-            email VARCHAR(255) NOT NULL UNIQUE,
-            full_name VARCHAR(255) NOT NULL,
-            password_hash TEXT NOT NULL,
-            is_active BOOLEAN NOT NULL DEFAULT TRUE,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """,
-        f"""
-        CREATE TABLE IF NOT EXISTS workbooks (
-            id {pk_sql},
-            user_id INTEGER NOT NULL,
-            name VARCHAR(255) NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """,
-        f"""
-        CREATE TABLE IF NOT EXISTS transactions (
-            id {pk_sql},
-            user_id INTEGER NOT NULL,
-            workbook_id INTEGER,
-            tx_date VARCHAR(32) NOT NULL,
-            weigh_bridge VARCHAR(128) DEFAULT '',
-            category VARCHAR(128) DEFAULT 'Scrap',
-            weight_kg DOUBLE PRECISION DEFAULT 0,
-            rate_pkr DOUBLE PRECISION DEFAULT 0,
-            credit_pkr DOUBLE PRECISION DEFAULT 0,
-            debit_pkr DOUBLE PRECISION DEFAULT 0,
-            supplier VARCHAR(255) DEFAULT 'Unknown',
-            tx_type VARCHAR(64) DEFAULT 'Scrap',
-            extra_json TEXT DEFAULT '{{}}',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """,
+    tables = [
+        (
+            "users",
+            f"""
+            CREATE TABLE IF NOT EXISTS users (
+                id {pk_sql},
+                email VARCHAR(255) NOT NULL UNIQUE,
+                full_name VARCHAR(255) NOT NULL,
+                password_hash TEXT NOT NULL,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        ),
+        (
+            "workbooks",
+            f"""
+            CREATE TABLE IF NOT EXISTS workbooks (
+                id {pk_sql},
+                user_id INTEGER NOT NULL,
+                name VARCHAR(255) NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        ),
+        (
+            "transactions",
+            f"""
+            CREATE TABLE IF NOT EXISTS transactions (
+                id {pk_sql},
+                user_id INTEGER NOT NULL,
+                workbook_id INTEGER,
+                tx_date VARCHAR(32) NOT NULL,
+                weigh_bridge VARCHAR(128) DEFAULT '',
+                category VARCHAR(128) DEFAULT 'Scrap',
+                weight_kg DOUBLE PRECISION DEFAULT 0,
+                rate_pkr DOUBLE PRECISION DEFAULT 0,
+                credit_pkr DOUBLE PRECISION DEFAULT 0,
+                debit_pkr DOUBLE PRECISION DEFAULT 0,
+                supplier VARCHAR(255) DEFAULT 'Unknown',
+                tx_type VARCHAR(64) DEFAULT 'Scrap',
+                extra_json TEXT DEFAULT '{{}}',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        ),
+    ]
+
+    indexes = [
         "CREATE INDEX IF NOT EXISTS idx_wb_user ON workbooks (user_id)",
         "CREATE INDEX IF NOT EXISTS idx_tx_user_wb_date ON transactions (user_id, workbook_id, tx_date)",
     ]
 
-    for stmt in statements:
-        try:
-            with engine.begin() as conn:
-                conn.execute(text(stmt))
-        except Exception as exc:
-            msg = str(exc).lower()
-            if (
-                "pg_type_typname_nsp_index" in msg
-                or "already exists" in msg
-                or "duplicate key" in msg
-            ):
+    with engine.connect() as conn:
+        for table_name, ddl in tables:
+            try:
+                if not is_sqlite:
+                    exists = conn.execute(
+                        text("SELECT to_regclass(:tname)"),
+                        {"tname": f"public.{table_name}"},
+                    ).scalar()
+                    if exists:
+                        continue
+                with engine.begin() as tx_conn:
+                    tx_conn.execute(text(ddl))
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "already exists" in msg or "duplicate key" in msg or "pg_type" in msg:
+                    continue
+                raise
+
+        for idx_sql in indexes:
+            try:
+                with engine.begin() as tx_conn:
+                    tx_conn.execute(text(idx_sql))
+            except Exception:
                 continue
-            raise
 
 
 def assert_workbook_owner(user_id: int, workbook_id: int) -> None:
