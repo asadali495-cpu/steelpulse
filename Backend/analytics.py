@@ -369,6 +369,82 @@ def delete_user_entry(entry_id: int, db_path: str = DB_PATH, user_id: Optional[i
     finally:
         conn.close()
 
+def update_user_entry(
+    entry_id: int,
+    updates: dict,
+    db_path: str = DB_PATH,
+    user_id: Optional[int] = None,
+) -> Optional[dict]:
+    allowed_fields = {
+        "tx_date",
+        "weigh_bridge",
+        "category",
+        "weight_kg",
+        "rate_pkr",
+        "amount_cr",
+        "amount_dt",
+        "supplier",
+        "item_type",
+    }
+    clean = {k: v for k, v in updates.items() if k in allowed_fields and v is not None}
+    if not clean:
+        return None
+
+    ph = "%s" if _is_postgres() else "?"
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+
+        # Fetch existing row first (scoped by user_id unless owner passes None)
+        if user_id is None:
+            cur.execute(
+                f"SELECT id, user_id, weight_kg, rate_pkr, amount_cr, amount_dt, category FROM user_transactions WHERE id = {ph}",
+                (int(entry_id),),
+            )
+        else:
+            cur.execute(
+                f"SELECT id, user_id, weight_kg, rate_pkr, amount_cr, amount_dt, category FROM user_transactions WHERE id = {ph} AND user_id = {ph}",
+                (int(entry_id), int(user_id)),
+            )
+        existing = cur.fetchone()
+        if not existing:
+            return None
+
+        old_weight = float(existing[2] or 0.0)
+        old_rate = float(existing[3] or 0.0)
+        new_weight = float(clean.get("weight_kg", old_weight))
+        new_rate = float(clean.get("rate_pkr", old_rate))
+        new_category = str(clean.get("category", existing[6] or ""))
+
+        # Auto-recalculate credit if weight or rate changed and caller didn't explicitly override amount_cr
+        if (
+            "amount_cr" not in clean
+            and ("weight_kg" in clean or "rate_pkr" in clean)
+            and new_category.lower() != "payment"
+        ):
+            clean["amount_cr"] = round(new_weight * new_rate, 2)
+
+        assignments = ", ".join(f"{col} = {ph}" for col in clean.keys())
+        params = list(clean.values()) + [int(entry_id)]
+        where_clause = f"WHERE id = {ph}"
+        if user_id is not None:
+            where_clause += f" AND user_id = {ph}"
+            params.append(int(user_id))
+
+        cur.execute(f"UPDATE user_transactions SET {assignments} {where_clause}", tuple(params))
+        conn.commit()
+        if cur.rowcount <= 0:
+            return None
+
+        return {
+            "id": int(entry_id),
+            "weight_kg": new_weight,
+            "rate_pkr": new_rate,
+            "amount_cr": float(clean.get("amount_cr", existing[4] or 0.0)),
+            "amount_dt": float(clean.get("amount_dt", existing[5] or 0.0)),
+        }
+    finally:
+        conn.close()
 
 def save_user_dataframe_to_db(
     df: pd.DataFrame,

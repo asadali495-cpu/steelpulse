@@ -13,6 +13,7 @@ import {
   LayoutDashboard,
   Lock,
   LogOut,
+  Pencil,
   Plus,
   RotateCcw,
   Scale,
@@ -22,6 +23,7 @@ import {
   TrendingUp,
   Users,
   Wallet,
+  X,
 } from "lucide-react";
 import { OwnerLoginModal } from "@/components/owner-login-modal";
 import {
@@ -178,6 +180,17 @@ export default function HomePage() {
   const [weightKg, setWeightKg] = useState("");
   const [ratePkr, setRatePkr] = useState("");
   const [debitPkr, setDebitPkr] = useState("");
+
+  const [editingEntry, setEditingEntry] = useState<any>(null);
+  const [editDate, setEditDate] = useState("");
+  const [editSupplier, setEditSupplier] = useState("");
+  const [editCategory, setEditCategory] = useState("MS");
+  const [editWeighBridge, setEditWeighBridge] = useState("");
+  const [editWeightKg, setEditWeightKg] = useState("");
+  const [editRatePkr, setEditRatePkr] = useState("");
+  const [editCreditPkr, setEditCreditPkr] = useState("");
+  const [editDebitPkr, setEditDebitPkr] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const liveCalculatedCredit = (Number(weightKg) || 0) * (Number(ratePkr) || 0);
 
@@ -489,6 +502,52 @@ export default function HomePage() {
       }
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  function openEditModal(entry: any) {
+    setEditingEntry(entry);
+    setEditDate(String(entry.date || ""));
+    setEditSupplier(String(entry.supplier || ""));
+    setEditCategory(String(entry.category || "MS"));
+    setEditWeighBridge(String(entry.weigh_bridge || ""));
+    setEditWeightKg(String(entry.weight_kg ?? 0));
+    setEditRatePkr(String(entry.rate_pkr ?? 0));
+    setEditCreditPkr(String(entry.credit_pkr ?? 0));
+    setEditDebitPkr(String(entry.debit_pkr ?? 0));
+  }
+
+  async function handleSaveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingEntry?.id) return;
+    setSavingEdit(true);
+    try {
+      await authedFetch(`/api/transactions/${editingEntry.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          date: editDate,
+          supplier: editSupplier.trim(),
+          category: editCategory.trim() || "MS",
+          weigh_bridge: editWeighBridge.trim() || "Ledger / Non-Weighed",
+          weight_kg: Number(editWeightKg) || 0,
+          rate_pkr: Number(editRatePkr) || 0,
+          credit_pkr: Number(editCreditPkr) || 0,
+          debit_pkr: Number(editDebitPkr) || 0,
+        }),
+      });
+      setEditingEntry(null);
+      showToast("Row updated and AI alerts/balances recalculated.");
+      await Promise.all([
+        loadOverview(supplierFilter, activeWorkbookId),
+        loadWorkbooks(token),
+      ]);
+    } catch (error) {
+      if (!(error instanceof UnauthorizedError)) {
+        showToast(error instanceof Error ? error.message : "Could not update entry.");
+      }
+    } finally {
+      setSavingEdit(false);
     }
   }
 
@@ -1153,7 +1212,7 @@ export default function HomePage() {
               <div className="mb-4">
                 <h2 className="text-lg font-bold text-slate-900">Recent Ledger Entries</h2>
                 <p className="text-sm text-slate-500">
-                  Every manual entry or uploaded row saved in your account
+                  Every manual entry or uploaded row saved in your account — click Edit to fix typos anytime
                 </p>
               </div>
 
@@ -1204,7 +1263,16 @@ export default function HomePage() {
                               : "—"}
                           </td>
                           {isAuthenticated && (
-                            <td className="py-3.5 text-right">
+                            <td className="py-3.5 text-right whitespace-nowrap space-x-2">
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(entry)}
+                                className="text-slate-400 hover:text-emerald-600 transition cursor-pointer"
+                                title="Edit entry"
+                              >
+                                <Pencil className="w-4 h-4 inline" />
+                                <span className="sr-only">Edit entry</span>
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => handleDeleteEntry(entry.id)}
@@ -1563,6 +1631,141 @@ export default function HomePage() {
           </section>
         )}
       </main>
+
+      {/* Edit Row Modal */}
+      {editingEntry && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-2xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-lg p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900">Edit Ledger Row</h3>
+                <p className="text-xs text-slate-500">
+                  Fix imported Excel mistakes directly — no re-upload needed.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingEntry(null)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEdit} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Date</label>
+                  <input
+                    type="date"
+                    value={editDate}
+                    onChange={(e) => setEditDate(e.target.value)}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Supplier</label>
+                  <input
+                    type="text"
+                    value={editSupplier}
+                    onChange={(e) => setEditSupplier(e.target.value)}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Grade</label>
+                  <input
+                    type="text"
+                    value={editCategory}
+                    onChange={(e) => setEditCategory(e.target.value)}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Weigh Bridge</label>
+                  <input
+                    type="text"
+                    value={editWeighBridge}
+                    onChange={(e) => setEditWeighBridge(e.target.value)}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Weight (kg)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={editWeightKg}
+                    onChange={(e) => {
+                      const nextW = e.target.value;
+                      setEditWeightKg(nextW);
+                      if (editCategory.toLowerCase() !== "payment") {
+                        setEditCreditPkr(String((Number(nextW) || 0) * (Number(editRatePkr) || 0)));
+                      }
+                    }}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Rate (PKR/kg)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={editRatePkr}
+                    onChange={(e) => {
+                      const nextR = e.target.value;
+                      setEditRatePkr(nextR);
+                      if (editCategory.toLowerCase() !== "payment") {
+                        setEditCreditPkr(String((Number(editWeightKg) || 0) * (Number(nextR) || 0)));
+                      }
+                    }}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Credit (+ PKR)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={editCreditPkr}
+                    onChange={(e) => setEditCreditPkr(e.target.value)}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Debit (- PKR)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={editDebitPkr}
+                    onChange={(e) => setEditDebitPkr(e.target.value)}
+                    className="w-full rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingEntry(null)}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEdit}
+                  className="rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-2 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+                >
+                  {savingEdit ? "Saving..." : "Save Changes"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

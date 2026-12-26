@@ -27,6 +27,7 @@ from analytics import (
     load_user_dataframe_from_db,
     save_user_dataframe_to_db,
     train_and_evaluate_reference_model,
+    update_user_entry,
 )
 
 DB_TARGET = os.getenv("DATABASE_URL") or "steel_ledger.db"
@@ -41,7 +42,7 @@ ROLE_OWNER = "owner"
 ROLE_USER = "user"
 ROLE_VIEWER = "viewer"
 
-MAX_UPLOAD_BYTES = 4 * 1024 * 1024  # Vercel rejects request bodies above ~4.5 MB anyway
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 MAX_UPLOAD_ROWS = 20_000
 UPLOAD_KNOWN_COLUMNS = {
     "Date", "Weigh Bridge", "Category", "Weight (kg)", "Rate (PKR)",
@@ -342,6 +343,18 @@ class TransactionCreate(BaseModel):
         return value
 
 
+class TransactionUpdate(BaseModel):
+    date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    supplier: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    category: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    item_type: Optional[str] = Field(default=None, max_length=40)
+    weigh_bridge: Optional[str] = Field(default=None, max_length=80)
+    weight_kg: Optional[float] = Field(default=None, ge=0, le=10_000_000)
+    rate_pkr: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    credit_pkr: Optional[float] = Field(default=None, ge=0, le=1_000_000_000_000)
+    debit_pkr: Optional[float] = Field(default=None, ge=0, le=1_000_000_000_000)
+
+
 @app.get("/")
 def root():
     return {"status": "ok", "service": "Steel Pulse AI Backend"}
@@ -502,6 +515,46 @@ def create_transaction(
     ])
     save_user_dataframe_to_db(new_row, DB_TARGET, user_id=user_id, workbook_id=payload.workbook_id)
     return {"status": "saved", "credit_pkr": credit_amount, "created_by": username, "role": role}
+
+
+@app.patch("/api/transactions/{entry_id}")
+def patch_transaction(
+    entry_id: int,
+    payload: TransactionUpdate,
+    session: Tuple[int, str, str] = Depends(require_authenticated_user),
+):
+    _ensure_initialized()
+    user_id, _, role = session
+
+    updates: Dict[str, Any] = {}
+    if payload.date is not None:
+        updates["tx_date"] = payload.date
+    if payload.supplier is not None:
+        updates["supplier"] = payload.supplier.strip()
+    if payload.category is not None:
+        updates["category"] = payload.category.strip()
+    if payload.item_type is not None:
+        updates["item_type"] = payload.item_type.strip()
+    if payload.weigh_bridge is not None:
+        updates["weigh_bridge"] = payload.weigh_bridge.strip()
+    if payload.weight_kg is not None:
+        updates["weight_kg"] = float(payload.weight_kg)
+    if payload.rate_pkr is not None:
+        updates["rate_pkr"] = float(payload.rate_pkr)
+    if payload.credit_pkr is not None:
+        updates["amount_cr"] = float(payload.credit_pkr)
+    if payload.debit_pkr is not None:
+        updates["amount_dt"] = float(payload.debit_pkr)
+
+    updated = update_user_entry(
+        entry_id=entry_id,
+        updates=updates,
+        db_path=DB_TARGET,
+        user_id=None if role == ROLE_OWNER else user_id,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Entry not found")
+    return {"status": "updated", "entry": updated}
 
 
 @app.delete("/api/transactions/{entry_id}")
